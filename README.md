@@ -2,7 +2,7 @@
 
 **100% Local Live Manga Translator for NVIDIA GTX & RTX GPUs** — read Japanese and Chinese manga directly in Chrome, Edge, or Brave, or batch-translate chapter folders offline with zero cloud APIs.
 
-[English](README.md) · [Tiếng Việt](README.vi.md) · [Extension Guide](extension/README.md) · [Licenses](THIRD_PARTY_LICENSES.md)
+[English](README.md) · [Tiếng Việt](README.vi.md) · [Download Release](https://github.com/Izu117/Everyweeb/releases/latest) · [Extension Guide](extension/README.md) · [Licenses](THIRD_PARTY_LICENSES.md)
 
 ---
 
@@ -44,8 +44,9 @@
 - NVIDIA GPU with recent drivers (recommended R528+ for CUDA 12.4; older drivers fall back to Vulkan automatically)
 - [uv](https://docs.astral.sh/uv/) (recommended, auto-installs portable Python 3.11) **or** Python 3.11+ on `PATH`
 
-### 1. Install
-Double-click **`Install.bat`**, or run in PowerShell:
+### 1. Download & Install
+1. Download **`Everyweeb-v1.0.0-Windows.zip`** from the [Latest Release](https://github.com/Izu117/Everyweeb/releases/latest) *(or clone this repo)* and extract it to a folder (e.g., `C:\Everyweeb`).
+2. Double-click **`Install.bat`**, or run in PowerShell:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
