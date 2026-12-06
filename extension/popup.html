@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title data-i18n="popupTitle">Everyweeb</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <h1 data-i18n="popupTitle">Everyweeb</h1>
+    <p class="connection" role="status">
+      <span id="status-dot" class="dot"></span>
+      <span id="status-text" data-i18n="statusChecking">Checking local server...</span>
+    </p>
+  </header>
+
+  <main>
+    <label class="card switch-card">
+      <span class="switch-copy">
+        <strong data-i18n="autoSwitchTitle">Auto-translate this site</strong>
+        <span id="site-host" class="host">…</span>
+        <span id="page-stats" class="muted"></span>
+      </span>
+      <input id="auto-toggle" type="checkbox" role="switch" disabled>
+      <span class="switch" aria-hidden="true"></span>
+    </label>
+
+    <div class="fields">
+      <label for="language" data-i18n="labelSourceLang">Source</label>
+      <select id="language">
+        <option value="auto" data-i18n="langAuto">Auto (Japanese / Chinese)</option>
+        <option value="ja" data-i18n="langJa">Japanese (JA)</option>
+        <option value="zh-Hans" data-i18n="langZh">Chinese (ZH)</option>
+      </select>
+
+      <label for="target-lang" data-i18n="labelTargetLang">Translate to</label>
+      <select id="target-lang">
+        <option value="en" data-i18n="targetEn">English (Recommended)</option>
+        <option value="vi" data-i18n="targetVi">Vietnamese (Tiếng Việt)</option>
+      </select>
+
+      <label for="model" data-i18n="labelModel">Model</label>
+      <select id="model">
+        <option value="auto" data-i18n="modelAuto">Auto (Match GPU Profile)</option>
+        <option value="qwen3_1.7b" data-i18n="modelQwen3_17b">Qwen3 1.7B (Ultra-Light · 4 GB VRAM)</option>
+        <option value="qwen3_4b" data-i18n="modelQwen3_4b">Qwen3 4B Instruct (Balanced · 6–8 GB)</option>
+        <option value="qwen3.5_4b" data-i18n="modelQwen35_4b">Qwen3.5 4B (Fast Context · 6–8 GB)</option>
+        <option value="qwen2.5_7b" data-i18n="modelQwen25_7b">Qwen2.5 7B Instruct (8–12 GB)</option>
+        <option value="qwen3_8b" data-i18n="modelQwen3_8b">Qwen3 8B (High Quality · 10–12 GB)</option>
+        <option value="qwen3.5_9b" data-i18n="modelQwen35_9b">Qwen3.5 9B (Best Quality · 12–16+ GB)</option>
+      </select>
+
+      <label for="sfx-mode" data-i18n="labelSfx">SFX</label>
+      <select id="sfx-mode">
+        <option value="replace" data-i18n="sfxReplace">Smart replace (Default)</option>
+        <option value="note" data-i18n="sfxNote">Keep original + note</option>
+        <option value="keep" data-i18n="sfxKeep">Keep original SFX</option>
+      </select>
+    </div>
+
+    <div class="actions">
+      <button id="translate-now" type="button" class="primary" disabled data-i18n="btnTranslateNow">Translate visible pages</button>
+      <button id="toggle-original" type="button" disabled data-i18n="btnToggleOriginal">Show / Hide translation (Alt+V)</button>
+      <button id="clear-cache" type="button" class="quiet" data-i18n="btnClearCache">Clear server cache</button>
+    </div>
+
+    <p id="notice" class="notice" role="status" aria-live="polite"></p>
+  </main>
+
+  <footer>
+    <details>
+      <summary data-i18n="summaryServerUrl">Server address</summary>
+      <input id="server-url" type="url" spellcheck="false" aria-label="Server address" placeholder="http://127.0.0.1:8765">
+    </details>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

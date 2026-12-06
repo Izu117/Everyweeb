@@ -1,0 +1,17 @@
+{
+  "characters": {
+    "太郎": "Taro",
+    "花子": "Hanako"
+  },
+  "terms": {
+    "生徒会": "Student Council",
+    "風紀委員": "Disciplinary Committee",
+    "冒険者": "Adventurer",
+    "ダンジョン": "Dungeon",
+    "勇者": "Hero",
+    "魔王": "Demon Lord"
+  },
+  "sfx": {
+    "ドン": "BOOM"
+  }
+}

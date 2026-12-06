@@ -1,0 +1,347 @@
+"""Contour-aware lettering using SIL OFL fonts (with optional local custom font override)."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from itertools import groupby
+import math
+import os
+from pathlib import Path
+import re
+import unicodedata
+
+import cv2
+import numpy as np
+from fontTools.ttLib import TTFont
+from PIL import Image, ImageDraw, ImageFont
+
+from app.runtime import ROOT
+from app.vision.bubble_geometry import REFERENCE_SIZE, intersection_area, pixel_box, regions
+
+JAPANESE = re.compile(r"[\u3005\u303b\u3040-\u30ff\u31f0-\u31ff\u3400-\u9fff\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af]")
+
+DEFAULT_DIALOGUE_FONT = "PatrickHand-Regular.ttf"
+SECONDARY_DIALOGUE_FONT = "BeVietnamPro-Medium.ttf"
+SYMBOL_FALLBACK = "MPLUSRounded1c-Bold.ttf"
+SFX_DISPLAY_FONT = "Bangers.ttf"
+SFX_NOTE_FONT = "PatrickHand-Regular.ttf"
+
+MIN_SIZE, MAX_SIZE = 12, 34
+BODY_MIN, BODY_TARGET = 18, 42
+DARK_CAPTION_MIN = 14
+BODY_COMFORT_SIZE = 28
+LINE_HEIGHT = 1.15
+PADDING = 0.06
+INK = "#111111"
+HALO_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+
+
+def active_dialogue_font(root: Path | None = None) -> str:
+    """Resolve dialogue font: env override -> custom-dialogue.ttf -> bundled OFL default."""
+    fonts_dir = (Path(root) if root else ROOT) / "fonts"
+    env_font = os.environ.get("EVERYWEEB_DIALOGUE_FONT", "").strip()
+    if env_font and (fonts_dir / env_font).is_file():
+        return env_font
+    for candidate in ("custom-dialogue.ttf", DEFAULT_DIALOGUE_FONT, SECONDARY_DIALOGUE_FONT, "Nunito.ttf"):
+        if (fonts_dir / candidate).is_file():
+            return candidate
+    return DEFAULT_DIALOGUE_FONT
+
+
+def _font_path(file: str) -> Path:
+    fonts_dir = ROOT / "fonts"
+    candidate = fonts_dir / file
+    if candidate.is_file():
+        return candidate
+    for fallback in (DEFAULT_DIALOGUE_FONT, SECONDARY_DIALOGUE_FONT, "Nunito.ttf", SYMBOL_FALLBACK):
+        alt = fonts_dir / fallback
+        if alt.is_file():
+            return alt
+    return candidate
+
+
+@lru_cache(maxsize=None)
+def coverage(file: str) -> frozenset[int]:
+    with TTFont(_font_path(file)) as font:
+        return frozenset(font.getBestCmap())
+
+
+@lru_cache(maxsize=256)
+def face(file: str, size: int):
+    return ImageFont.truetype(str(_font_path(file)), size)
+
+
+class LetteringFace:
+    def __init__(self, family: str, size: int):
+        self.primary = face(family, size)
+        self.fallback = face(SYMBOL_FALLBACK, size)
+        self.codepoints = coverage(family)
+
+    def segments(self, text: str):
+        cursor = 0
+        for primary, characters in groupby(text, key=lambda char: ord(char) in self.codepoints):
+            segment = "".join(characters)
+            font = self.primary if primary else self.fallback
+            yield cursor, segment, font
+            cursor += font.getlength(segment)
+
+    def getbbox(self, text: str, anchor: str, stroke_width: int):
+        measured = []
+        for advance, segment, font in self.segments(text):
+            left, top, right, bottom = font.getbbox(segment, anchor=anchor, stroke_width=stroke_width)
+            measured.append((math.floor(left + advance), top, math.ceil(right + advance), bottom))
+        return (
+            min(b[0] for b in measured),
+            min(b[1] for b in measured),
+            max(b[2] for b in measured),
+            max(b[3] for b in measured),
+        )
+
+    def draw(self, draw, position, text: str, fill, stroke: int = 0):
+        x, y = position
+        for advance, segment, font in self.segments(text):
+            draw.text((x + advance, y), segment, fill=fill, font=font, anchor="ls", stroke_width=stroke, stroke_fill=fill)
+
+
+def font_for(text: str, style: str = "dialogue") -> str | None:
+    main = active_dialogue_font()
+    codepoints = {ord(char) for char in text if not char.isspace()}
+    return main if codepoints <= coverage(main) | coverage(SYMBOL_FALLBACK) else None
+
+
+def caption(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).translate(
+        str.maketrans(
+            {
+                "〜": "~",
+                "。": ".",
+                "、": ",",
+                "「": "“",
+                "」": "”",
+                "『": "“",
+                "』": "”",
+                "☉": "○",
+            }
+        )
+    )
+
+
+def wrapped(text: str, font, width: float, stroke: int) -> list[str]:
+    lines = []
+    line = ""
+    for word in text.split():
+        proposal = f"{line} {word}" if line else word
+        a, _, b, _ = font.getbbox(proposal, anchor="ls", stroke_width=stroke)
+        if b - a <= width:
+            line = proposal
+        else:
+            a, _, b, _ = font.getbbox(word, anchor="ls", stroke_width=stroke)
+            if b - a > width:
+                return []
+            if line:
+                lines.append(line)
+            line = word
+    if line:
+        lines.append(line)
+    return lines
+
+
+def ink_bounds(font, line: str, halo: bool, raster_scale: int, horizontal_scale: float):
+    bounds = font.getbbox(line, anchor="ls", stroke_width=0)
+    pad = 3 if halo else 0
+    return tuple(
+        math.floor(value * (horizontal_scale if index % 2 == 0 else 1) / raster_scale) - pad
+        if index < 2
+        else math.ceil(value * (horizontal_scale if index % 2 == 0 else 1) / raster_scale) + pad
+        for index, value in enumerate(bounds)
+    )
+
+
+def inset(rect):
+    x0, y0, x1, y1 = rect
+    dx = math.ceil((x1 - x0) * PADDING)
+    dy = math.ceil((y1 - y0) * PADDING)
+    return x0 + dx, y0 + dy, x1 - dx, y1 - dy
+
+
+def fit(
+    text: str,
+    family: str,
+    rect,
+    canvas_scale: float,
+    halo: bool = False,
+    align: str = "center",
+    horizontal_scale: float = 1.0,
+    min_size: int = MIN_SIZE,
+    max_size: int = MAX_SIZE,
+):
+    x0, y0, x1, y1 = inset(rect)
+    width, height = x1 - x0, y1 - y0
+
+    def at_size(logical):
+        size = round(logical * canvas_scale)
+        raster_scale = 2 if halo or horizontal_scale != 1 else 1
+        font = LetteringFace(family, size * raster_scale)
+        usable = width - 6 if halo else width
+        lines = wrapped(text, font, usable * raster_scale / horizontal_scale, 0)
+        if not lines:
+            return None
+        step = round(size * LINE_HEIGHT)
+        extents = [ink_bounds(font, line, halo, raster_scale, horizontal_scale) for line in lines]
+        top = min(i * step + bounds[1] for i, bounds in enumerate(extents))
+        bottom = max(i * step + bounds[3] for i, bounds in enumerate(extents))
+        if bottom - top > height:
+            return None
+        baseline = (y0 + y1 - bottom - top) // 2
+        runs, ink_boxes = [], []
+        for i, (line, bounds) in enumerate(zip(lines, extents)):
+            left, upper, right, lower = bounds
+            x = x0 - left if align == "left" else (x0 + x1 - right - left) // 2
+            y = baseline + i * step
+            box = (x + left, y + upper, x + right, y + lower)
+            if not (x0 <= box[0] <= box[2] <= x1 and y0 <= box[1] <= box[3] <= y1):
+                return None
+            ink_boxes.append(box)
+            runs.append((line, x, y))
+        return {
+            "logical_font_px": logical,
+            "font_px": size,
+            "font": family,
+            "safe_box": (x0, y0, x1, y1),
+            "ink_boxes": ink_boxes,
+            "runs": runs,
+            "raster_scale": raster_scale,
+            "horizontal_scale": horizontal_scale,
+            "stroke_px": 2.5 if halo else 0.0,
+        }
+
+    low, high = min_size, max_size
+    best = None
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = at_size(middle)
+        if candidate:
+            best = candidate
+            low = middle + 1
+        else:
+            high = middle - 1
+    return best
+
+
+def clear_art_rectangles(rect, occupied):
+    x0, y0, x1, y1 = rect
+    alternatives = set()
+    for left, top, right, bottom in occupied:
+        if not intersection_area(rect, (left, top, right, bottom)):
+            continue
+        alternatives.update(((x0, y0, left - 2, y1), (right + 2, y0, x1, y1), (x0, y0, x1, top - 2), (x0, bottom + 2, x1, y1)))
+    return sorted(box for box in alternatives if box[2] - box[0] >= 12 and box[3] - box[1] >= 12)
+
+
+def paint_line(image, draw, line: str, x: int, y: int, box, layout):
+    scale = layout["raster_scale"]
+    font = LetteringFace(layout["font"], layout["font_px"] * scale)
+    if scale == 1:
+        font.draw(draw, (x, y), line, layout["ink"])
+        return
+    x0, y0, x1, y1 = box
+    size = x1 - x0, y1 - y0
+    patch_size = size[0] * scale, size[1] * scale
+    ratio = layout["horizontal_scale"]
+    origin = (x - x0) * scale / ratio, (y - y0) * scale
+    ink = Image.new("L", (math.ceil(patch_size[0] / ratio), patch_size[1]))
+    font.draw(ImageDraw.Draw(ink), origin, line, 255)
+    if ratio != 1:
+        ink = ink.resize(patch_size, Image.Resampling.LANCZOS)
+    if layout["stroke_px"]:
+        halo = Image.fromarray(cv2.dilate(np.asarray(ink), HALO_KERNEL))
+        image.paste("#FFFFFF", box, halo.resize(size, Image.Resampling.LANCZOS))
+    image.paste(layout["ink"], box, ink.resize(size, Image.Resampling.LANCZOS))
+
+
+def letter_page(image, bubbles, clean_plate: bool = False, protected=(), unreadable=()):
+    draw = ImageDraw.Draw(image)
+    occupied = list(protected)
+    canvas_scale = max(1.0, max(image.size) / REFERENCE_SIZE)
+    chinese = any(item.get("ocr") == "ocr48px_zh" for item in bubbles)
+    for kind, rectangles, items in regions(
+        image,
+        bubbles,
+        clean_ocr=not clean_plate,
+        bubble_interior=True,
+        expand_shared=chinese,
+    ):
+        if kind == "clean":
+            x0, y0, x1, y1 = rectangles
+            if x1 > x0 and y1 > y0:
+                mask = Image.fromarray(items).resize((x1 - x0, y1 - y0), Image.Resampling.NEAREST)
+                image.paste("white", rectangles, mask)
+            continue
+        for item in items:
+            item.pop("render_warning", None)
+        text = caption(" ".join(item["text"] for item in items))
+        style = "narration" if kind == "white_box" else "dialogue"
+        family = font_for(text, style)
+        align = "left" if kind == "white_box" else "center"
+        invalid = not text.strip() or bool(JAPANESE.search(text))
+        layout, score = None, -math.inf
+        rectangle = rectangles[0] if rectangles else pixel_box(items[0], image.size)
+        if not invalid and family:
+            if rectangles:
+                rectangles = rectangles + clear_art_rectangles(rectangle, occupied)
+            original = pixel_box(items[0], image.size)
+
+            def preference(box):
+                return (box[0] + box[2] - original[0] - original[2]) ** 2 + (
+                    box[1] + box[3] - original[1] - original[3]
+                ) ** 2
+
+            rectangles.sort(key=preference)
+            for ratio in (1.0, 0.95, 0.9):
+                for candidate in rectangles:
+                    found = fit(
+                        text,
+                        family,
+                        candidate,
+                        canvas_scale,
+                        kind in {"artwork", "colored_bubble"},
+                        align,
+                        ratio,
+                        BODY_MIN,
+                        BODY_TARGET,
+                    )
+                    if not found or any(
+                        intersection_area(mark, prior) for mark in found["ink_boxes"] for prior in occupied
+                    ):
+                        continue
+                    line_count = len(found["runs"])
+                    single_words = sum(len(line.split()) == 1 for line, _, _ in found["runs"])
+                    quality = found["logical_font_px"] - 0.45 * line_count - 0.45 * single_words - 12 * (1 - ratio)
+                    if quality > score:
+                        layout, rectangle, score = found, candidate, quality
+                    if found["logical_font_px"] == BODY_TARGET and line_count == 1:
+                        break
+                if layout and (kind == "artwork" or layout["logical_font_px"] >= BODY_COMFORT_SIZE):
+                    break
+        item_ids = [item["id"] for item in items]
+        if not layout:
+            warning = "invalid translation" if invalid else "font missing glyphs" if not family else "text did not fit"
+            for item in items:
+                item["render_warning"] = warning
+                item["layout"] = {"rendered": False, "container": kind, "box": rectangle, "group": item_ids}
+            continue
+        layout["ink"] = INK
+        for (line, x, y), ink_box in zip(layout["runs"], layout["ink_boxes"]):
+            paint_line(image, draw, line, x, y, ink_box, layout)
+        occupied.extend(layout["ink_boxes"])
+        for item in items:
+            item["layout"] = {
+                **layout,
+                "container": kind,
+                "box": rectangle,
+                "group": item_ids,
+                "font_role": style,
+                "rendered": True,
+                "aligned": align,
+                "contained": True,
+            }

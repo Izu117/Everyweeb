@@ -1,0 +1,41 @@
+# Virtual environments, portable runtimes, and downloaded binaries
+.venv/
+vendor/
+cache/
+models/
+fonts/
+output/
+config.local.json
+rules/glossary.json
+
+# Weights and large binaries (safety net)
+*.gguf
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors
+*.onnx
+*.dll
+*.exe
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+*.log
+*.tmp
+*.part
+
+# Images (keep only extension icons)
+*.png
+!extension/icons/icon*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.avif
+*.bmp
+*.tif
+*.tiff

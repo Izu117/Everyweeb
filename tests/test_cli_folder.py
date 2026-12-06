@@ -1,0 +1,80 @@
+"""Offline unit tests for Everyweeb's compact folder translation CLI."""
+
+import base64
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock
+
+from PIL import Image
+
+from app import cli
+
+
+def _save_page(path: Path, color):
+    Image.new("RGB", (64, 64), color).save(path, format="PNG")
+
+
+def _png_b64(color):
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color).save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+class FolderCliTests(unittest.IsolatedAsyncioTestCase):
+    def test_natural_numeric_ordering(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("page10.png", "page2.png", "page1.png", "notes.txt"):
+                (root / name).write_bytes(b"x")
+            ordered = [p.name for p in cli.list_chapter_images(root)]
+            self.assertEqual(ordered, ["page1.png", "page2.png", "page10.png"])
+
+    async def test_translate_folder_renders_pages_rolls_context_and_resumes(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_dir = root / "chapter_01"
+            out_dir = root / "out"
+            in_dir.mkdir()
+            _save_page(in_dir / "01.png", (255, 255, 255))
+            _save_page(in_dir / "02.png", (240, 240, 240))
+
+            seen_contexts = []
+
+            async def fake_translate(image, **kwargs):
+                seen_contexts.append(list(kwargs["context"]))
+                idx = len(seen_contexts)
+                return {
+                    "status": "ok",
+                    "language": "ja",
+                    "model": "qwen3_4b",
+                    "bubbles": [{"id": "b001", "text": f"Line {idx}"}],
+                    "context_out": [{"src": f"src{idx}", "text": f"Line {idx}"}],
+                    "image_base64": _png_b64((200, 220, 255)),
+                    "render_warning_count": 0,
+                    "timings": {"total_ms": 50.0},
+                }
+
+            engine = SimpleNamespace(start=AsyncMock(), close=AsyncMock(), translate_page=AsyncMock(side_effect=fake_translate))
+            summary = await cli.translate_folder(in_dir, out_dir, target_lang="en", engine=engine)
+            self.assertEqual(summary["pages_total"], 2)
+            self.assertTrue((out_dir / "01.png").is_file())
+            self.assertTrue((out_dir / "02.png").is_file())
+            self.assertTrue((out_dir / "summary.json").is_file())
+            self.assertEqual(seen_contexts[0], [])
+            self.assertEqual(seen_contexts[1], [{"src": "src1", "text": "Line 1"}])
+
+            # Resume skips existing rendered pages without re-calling the engine.
+            engine.translate_page.reset_mock()
+            resumed = await cli.translate_folder(in_dir, out_dir, target_lang="en", resume=True, engine=engine)
+            self.assertEqual(engine.translate_page.await_count, 0)
+            self.assertTrue(all(page.get("skipped") for page in resumed["pages"]))
+            report = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["pages_total"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

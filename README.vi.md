@@ -1,0 +1,49 @@
+# Everyweeb (Hướng dẫn Tiếng Việt)
+
+**Công cụ dịch truyện tranh trực tiếp 100% cục bộ cho GPU NVIDIA GTX & RTX** — dịch manga Nhật và Trung ngay trên trình duyệt Chrome/Edge/Brave hoặc dịch nhanh cả thư mục truyện tại máy, không gửi ảnh lên máy chủ ngoài.
+
+[English](README.md) · [Tiếng Việt](README.vi.md) · [Giấy phép bên thứ ba](THIRD_PARTY_LICENSES.md)
+
+---
+
+## Tính năng chính
+
+- **100% Cục bộ & Riêng tư**: Toàn bộ nhận diện bóng thoại, OCR, xóa chữ và dịch bằng LLM chạy hoàn toàn trên `127.0.0.1`.
+- **Tự chọn cấu hình cho cả GTX lẫn RTX**: Tự nhận diện VRAM (`4–24+ GB`), kiến trúc GPU (`GTX 1060/1650/1660` cho tới `RTX 20/30/40/50`), tự chọn wheel PyTorch (`cu124` giữ hỗ trợ Pascal `sm_61`, `cu128` cho RTX 50xx `sm_120`), tự tắt FlashAttention trên Pascal/Vulkan và tự động dự phòng sang **Vulkan** nếu driver CUDA cũ.
+- **Dual-OCR + Redraw thông minh**:
+  - **RT-DETR-v2** + **CTD** gộp cột thoại trong bóng chính xác.
+  - **Hayai OCR v2.7** cho thoại Nhật/SFX kết hợp **`ocr_ar_48px`** cho thoại Trung phồn/giản thể.
+  - Xóa nhanh lòng bóng trắng (không gọi LaMa, giữ sắc nét viền đen) và chỉ vá LaMa cục bộ cho nền họa tiết/screentone.
+- **Tiện ích trình duyệt đa ngôn ngữ tự động**: Mặc định tiếng Anh và **tự động chuyển sang tiếng Việt** nếu trình duyệt của bạn đặt ngôn ngữ tiếng Việt. Hỗ trợ bật riêng theo từng trang web, tải trước 2 trang kế tiếp và phím tắt **`Alt+V`** để đối chiếu bản gốc/bản dịch.
+- **CLI dịch thư mục gọn**: Dùng chung nhân Live để dịch nguyên chương truyện trên ổ cứng.
+
+---
+
+## Cài đặt nhanh 1-Click (Windows)
+
+1. Yêu cầu: Windows 10/11 64-bit, GPU NVIDIA (nên dùng driver mới; driver cũ tự chuyển Vulkan), và [uv](https://docs.astral.sh/uv/) (khuyên dùng) hoặc Python 3.11+.
+2. Nhấp đúp **`Install.bat`** hoặc chạy PowerShell trong thư mục `Everyweeb`:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+Script sẽ tự kiểm tra GPU, cài đúng PyTorch, tải `llama.cpp` (`cuda-12.4`, `cuda-13.5` hoặc `vulkan`), tải bộ font Google Fonts (OFL) và tải model Vision + LLM phù hợp VRAM có kiểm tra **SHA-256**.
+
+### Dùng trên trình duyệt
+1. Chạy **`Start-Live-Server.bat`**.
+2. Mở `chrome://extensions` (hoặc `edge://extensions`, `brave://extensions`) → bật **Developer mode** → chọn **Load unpacked** → trỏ tới thư mục `extension/`.
+3. Mở trang truyện, bấm biểu tượng **Everyweeb**, bật **Tự động dịch trang này** (hoặc bấm **Dịch trang đang xem**). Bấm **`Alt+V`** để ẩn/hiện bản dịch.
+
+### Dịch cả thư mục truyện (CLI)
+```powershell
+# Dịch sang Tiếng Việt
+.\Translate-Folder.ps1 "C:\DuongDan\Chuong01" -TargetLang vi
+
+# Dịch sang Tiếng Anh kèm bảng thuật ngữ riêng
+.\Translate-Folder.ps1 "C:\DuongDan\Chuong01" -TargetLang en -Glossary .\rules\glossary.example.json -Resume
+```
+
+### Tùy chỉnh Glossary & Font cá nhân
+- Sao chép `rules/glossary.example.json` thành `rules/glossary.json` để khóa tên nhân vật/thuật ngữ.
+- Mặc định dùng font mở SIL OFL (`PatrickHand-Regular.ttf`, `BeVietnamPro-Medium.ttf`, `Bangers.ttf` — đủ dấu tiếng Việt). Nếu muốn dùng font truyện riêng trên máy, chỉ cần đặt file tại `fonts/custom-dialogue.ttf`.

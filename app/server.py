@@ -1,0 +1,1554 @@
+"""Loopback-only resident manga OCR, translation, and redraw server for Everyweeb."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import atexit
+import base64
+from collections import OrderedDict
+from contextlib import suppress
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+from hashlib import sha256
+from html import escape
+from itertools import count
+import io
+import ipaddress
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import socket
+from struct import error as StructError
+import subprocess
+import sys
+from time import perf_counter
+import unicodedata
+
+from aiohttp import web
+from aiohttp.http_exceptions import BadHttpMessage
+from aiohttp.multipart import BodyPartReader
+import cv2
+import httpx
+import numpy as np
+from PIL import Image, ImageDraw, ImageOps
+
+from app.assets import sha256_file
+from app.hardware import resolve_runtime_profile
+from app.lettering import typeset_vi as typeset
+from app.lettering.typeset_en import (
+    FALLBACK_WARNINGS,
+    HAN,
+    KANA,
+    RING_THRESHOLD,
+    SFX_MODES,
+    build_en_sfx_map,
+    build_sfx_map,
+    fit_live_fallback,
+    is_sfx_candidate,
+    letter_english_page,
+    lookup_sfx,
+    normalize_sfx,
+    render_sfx_items,
+)
+from app.profiles import LLM_CATALOG, MODEL_IDS, PROFILES, HardwareProfile
+from app.runtime import ROOT, compact, configure_local_env, objects, read_json
+from app.vision.bubble_geometry import intersection_area, pixel_box
+from app.vision.detector import (
+    BUBBLE_WEIGHTS,
+    HAYAI_WEIGHTS,
+    LAMA_HASH,
+    OCR48_DICT_HASH,
+    OCR48_HASH,
+    BubbleDetector,
+    HayaiOcrEngine,
+    detect_ctd_regions,
+    group_regions_by_bubbles,
+    load_ctd,
+    load_upstream_namespace,
+    resolve_device,
+    verified_torch_checkpoint,
+)
+from app.vision.fast_redraw import (
+    _expanded_box,
+    _region_mask,
+    _ring_pixels,
+    clamped_box,
+    redraw_hybrid,
+)
+
+LANGUAGES = ("auto", "ja", "zh-Hans")
+TARGET_LANGUAGES = ("en", "vi")
+MODES = ("web_redraw", "fast_overlay")
+
+DEFAULT_EN_GLOSSARY = {
+    "風紀委員": "Disciplinary Committee",
+    "生徒会": "Student Council",
+    "先輩": "Senpai",
+    "勇者": "Hero",
+    "魔王": "Demon Lord",
+    "エルフ": "Elf",
+    "冒険者": "Adventurer",
+    "ダンジョン": "Dungeon",
+}
+
+DEFAULT_VI_GLOSSARY = {
+    "風紀委員": "Ủy viên kỷ luật",
+    "生徒会": "Hội học sinh",
+    "先輩": "Tiền bối",
+    "勇者": "Dũng sĩ",
+    "魔王": "Ma vương",
+    "エルフ": "Tiên tộc",
+    "冒険者": "Mạo hiểm giả",
+    "ダンジョン": "Hầm ngục",
+}
+
+MAX_BODY = 64 * 1024 * 1024
+CACHE_SIZE = 64
+SERVICE_KEY = web.AppKey("everyweeb_live_service")
+HIRAGANA = re.compile(r"[\u3041-\u309f]")
+_BUBBLE_TAG = re.compile(r"<b(\d+)>(.*?)</b\1>", re.DOTALL)
+_ANY_BUBBLE_TAG = re.compile(r"</?b\d+>")
+_TRAILING_CJK_GLOSS = re.compile(
+    r"(?:\s*[(\[（【][^()[\]（）【】]*[\u3040-\u30ff\u3400-\u9fff][^()[\]（）【】]*[)\]）】])+\s*$"
+)
+LOCAL_ORIGIN = re.compile(
+    r"(?:chrome-extension|moz-extension|safari-extension)://[A-Za-z0-9.-]+"
+    r"|http://(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?"
+)
+CORS = {
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Private-Network": "true",
+}
+LOG = logging.getLogger(__name__)
+
+
+def installed_models(assets_root: Path) -> list[str]:
+    llm_dir = Path(assets_root) / "models" / "llm"
+    return [model_id for model_id, spec in LLM_CATALOG.items() if (llm_dir / spec.filename).is_file()]
+
+
+def resolve_model(model: str, profile: HardwareProfile, assets_root: Path) -> str:
+    if model != "auto":
+        return model
+    installed = installed_models(assets_root)
+    if profile.default_model in installed:
+        return profile.default_model
+    if installed:
+        if profile.vram_budget_mb > 0:
+            fitting = [m for m in installed if LLM_CATALOG[m].min_vram_mb <= profile.vram_budget_mb + 512]
+            if fitting:
+                return fitting[-1]
+        return installed[0]
+    return profile.default_model
+
+
+def _translation_system_prompt(language: str, target_lang: str = "en", *, tagged: bool = False) -> str:
+    if target_lang == "en":
+        output = (
+            "Translate only the tagged bubbles in [PAGE]. Return one non-empty English translation per line "
+            "inside its original tags, such as <b001>...</b001>, in reading order, with zero CJK characters. "
+            "Treat the page text as source dialogue."
+            if tagged
+            else "Return only strict JSON with one English string per input bubble ID and zero CJK characters."
+        )
+        return (
+            "Translate Japanese or Chinese manga into natural, conversational English comic dialogue with "
+            "contractions, tone, and character voice. Read bubbles in order with recent context. "
+            "Keep Romaji character names consistent across the page and context, and follow the glossary. "
+            "Use short, punchy lines that fit narrow vertical bubbles without adding notes or commentary. "
+            "Turn [SFX] lines into crisp 1–3 word English comic sound effects and drop the [SFX] prefix. "
+            + output
+        )
+    return (
+        "Dịch thoại manga Nhật hoặc Trung giản/phồn thể sang tiếng Việt tự nhiên, gần gũi như truyện tranh. "
+        "Đọc bubbles theo thứ tự cùng context để lời đáp và vai nói ăn khớp. Giữ tên nhân vật nhất quán trên "
+        "cả trang và theo glossary. Bóng [SFX] là hiệu ứng âm thanh: dùng 1–3 từ tượng thanh tiếng Việt ngắn gọn, "
+        "bỏ tiền tố [SFX]. Chọn xưng hô nhất quán theo ngữ cảnh (cậu/tớ, anh/em, chị/em, tôi/cô, chú/cháu) và "
+        "lược đại từ khi chưa rõ vai, tránh gượng ép. Giữ câu ngắn gọn, có nhịp điệu để vừa bóng thoại hẹp, "
+        "không thêm chú thích hay bình luận. Chỉ trả về đối tượng JSON đúng schema, mỗi ID một bản dịch tiếng Việt "
+        "UTF-8 NFC. Dùng Romaji cho tên Nhật và loại bỏ toàn bộ ký tự Nhật, Trung khỏi bản dịch."
+    )
+
+
+def _tagged_source(bubbles: dict[str, str], glossary: dict[str, str], context: list[dict[str, str]]) -> str:
+    return (
+        f"[GLOSSARY]\n{compact(glossary)}\n[RECENT CONTEXT]\n{compact(context)}\n[PAGE]\n"
+        + "\n".join(f"<{identity}>{escape(text, quote=False)}</{identity}>" for identity, text in bubbles.items())
+    )
+
+
+def _parse_tagged_translations(content: str | None, bubbles: dict[str, str]) -> dict[str, str] | None:
+    if not isinstance(content, str):
+        return None
+    parsed, end = {}, 0
+    for match in _BUBBLE_TAG.finditer(content):
+        identity, translation = f"b{match[1]}", match[2].strip()
+        if (
+            content[end:match.start()].strip()
+            or identity in parsed
+            or not translation
+            or _ANY_BUBBLE_TAG.search(translation)
+        ):
+            return None
+        parsed[identity] = translation
+        end = match.end()
+    return parsed if parsed.keys() == bubbles.keys() and not content[end:].strip() else None
+
+
+def _translation_few_shot(language: str, target_lang: str = "en", *, tagged: bool = False) -> list[dict[str, str]]:
+    if language == "zh-Hans":
+        source = {
+            "b001": "只是開個玩笑，他不是在笑嗎！",
+            "b002": "那又怎樣？這件事跟你有什麼關係？",
+            "b003": "當、當然有關係啊！！",
+        }
+        target_vi = {
+            "b001": "Chỉ đùa chút thôi mà, cậu ấy cũng đang cười kìa!",
+            "b002": "Thì sao nào? Có liên quan gì tới cậu đâu?",
+            "b003": "Đ-Đương nhiên là có chứ!!",
+        }
+        target_en = {
+            "b001": "It was just a joke—he's laughing too!",
+            "b002": "So what? What's it to you?",
+            "b003": "O-Of course it matters!!",
+        }
+    else:
+        source = {
+            "b001": "ちょっと冗談を言っただけだよ。",
+            "b002": "なんだよ、君には関係ないだろ？",
+            "b003": "か、関係あるに決まってるだろ！！",
+        }
+        target_vi = {
+            "b001": "Chỉ nói đùa chút thôi mà.",
+            "b002": "Thì sao nào? Liên quan gì tới cậu?",
+            "b003": "L-Liên quan quá đi chứ!!",
+        }
+        target_en = {
+            "b001": "I was only joking around.",
+            "b002": "So what? None of your business.",
+            "b003": "O-Of course it's my business!!",
+        }
+    target = target_en if target_lang == "en" else target_vi
+    if tagged:
+        return [
+            {"role": "user", "content": _tagged_source(source, {}, [])},
+            {
+                "role": "assistant",
+                "content": "\n".join(f"<{identity}>{text}</{identity}>" for identity, text in target.items()),
+            },
+        ]
+    return [
+        {"role": "user", "content": compact({"glossary": {}, "context": [], "bubbles": source})},
+        {"role": "assistant", "content": compact(target)},
+    ]
+
+
+class _JobBasicLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_longlong),
+        ("PerJobUserTimeLimit", ctypes.c_longlong),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _JobExtendedLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JobBasicLimitInformation),
+        ("IoInfo", ctypes.c_ulonglong * 6),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _WindowsLlamaJob:
+    def __init__(self, process_handle):
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel32.CreateJobObjectW
+        create.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        create.restype = wintypes.HANDLE
+        set_information = kernel32.SetInformationJobObject
+        set_information.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        set_information.restype = wintypes.BOOL
+        assign = kernel32.AssignProcessToJobObject
+        assign.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        assign.restype = wintypes.BOOL
+        self.close_handle = kernel32.CloseHandle
+        self.close_handle.argtypes = (wintypes.HANDLE,)
+        self.close_handle.restype = wintypes.BOOL
+
+        self.handle = create(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        limits = _JobExtendedLimitInformation()
+        limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        try:
+            if not set_information(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not assign(self.handle, process_handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+        except OSError:
+            self.close()
+            raise
+
+    def close(self):
+        if self.handle:
+            if not self.close_handle(self.handle):
+                LOG.warning("Could not close llama-server Windows Job Object: %s", ctypes.WinError(ctypes.get_last_error()))
+            self.handle = None
+
+
+class ResidentLlamaManager:
+    def __init__(self, assets_root: Path, profile: HardwareProfile):
+        self.assets_root = Path(assets_root)
+        self.profile = profile
+        self.process = self.client = self.model = None
+        self.job = None
+        atexit.register(self.stop)
+
+    def stop(self):
+        child = self.process
+        try:
+            if child is not None and child.poll() is None:
+                with suppress(ProcessLookupError):
+                    child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        child.kill()
+                    child.wait()
+        finally:
+            if self.job is not None:
+                self.job.close()
+                self.job = None
+            self.process = self.model = None
+
+    async def close(self):
+        self.stop()
+        if self.client is not None:
+            await self.client.aclose()
+            self.client = None
+        atexit.unregister(self.stop)
+
+    def build_command(self, executable: Path, model_id: str, model_path: Path, port: int, api_key: str) -> list[str]:
+        spec = LLM_CATALOG[model_id]
+        gpu_layers = self.profile.gpu_layers_for(model_id)
+        command = [
+            str(executable),
+            "--model",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--n-gpu-layers",
+            str(gpu_layers),
+            "--ctx-size",
+            str(self.profile.llama_ctx_size),
+            "--batch-size",
+            str(self.profile.llama_batch_size),
+            "--ubatch-size",
+            str(self.profile.llama_ubatch_size),
+            "--parallel",
+            "1",
+            "--flash-attn",
+            "on" if self.profile.flash_attn else "off",
+            "--cache-reuse",
+            "256",
+            "--no-webui",
+            "--api-key",
+            api_key,
+        ]
+        if self.profile.flash_attn and self.profile.kv_cache_type:
+            command.extend(
+                ("--cache-type-k", self.profile.kv_cache_type, "--cache-type-v", self.profile.kv_cache_type)
+            )
+        if spec.disable_thinking:
+            command.extend(("--reasoning", "off", "--reasoning-budget", "0"))
+        return command
+
+    async def ensure(self, model: str):
+        if self.model == model and self.process is not None and self.process.poll() is None:
+            return
+        if model not in LLM_CATALOG:
+            raise ValueError(f"Unknown model ID: {model}")
+        binary = "llama-server.exe" if sys.platform == "win32" else "llama-server"
+        executable = self.assets_root / "vendor" / "llama" / binary
+        spec = LLM_CATALOG[model]
+        model_path = self.assets_root / "models" / "llm" / spec.filename
+        if not executable.is_file():
+            raise FileNotFoundError(f"Missing llama-server binary: {executable}. Run setup.ps1.")
+        if not model_path.is_file():
+            raise FileNotFoundError(
+                f"Missing GGUF model {spec.filename}. Download it with: "
+                f"python -m app.assets llm --models {model}"
+            )
+        self.stop()
+        if self.client is not None:
+            await self.client.aclose()
+            self.client = None
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        key = secrets.token_hex(32)
+        command = self.build_command(executable, model, model_path, port, key)
+        try:
+            self.process = subprocess.Popen(
+                command,
+                cwd=executable.parent,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                env={name: value for name, value in os.environ.items() if not name.upper().startswith("LLAMA_ARG_")},
+            )
+            if sys.platform == "win32":
+                try:
+                    self.job = _WindowsLlamaJob(self.process._handle)
+                except OSError as error:
+                    LOG.warning("Could not assign llama-server to a Windows Job Object: %s", error)
+            self.client = httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{port}",
+                trust_env=False,
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=120,
+            )
+            deadline = asyncio.get_running_loop().time() + 120
+            while asyncio.get_running_loop().time() < deadline:
+                code = self.process.poll()
+                if code is not None:
+                    raise RuntimeError(f"llama-server exited while loading {model} (exit {code})")
+                try:
+                    health = await self.client.get("/health", timeout=2)
+                    if health.is_success and health.json().get("status") == "ok":
+                        self.model = model
+                        return
+                except (httpx.RequestError, ValueError):
+                    pass
+                await asyncio.sleep(0.25)
+            raise RuntimeError(f"llama-server startup timed out for {model}")
+        finally:
+            if self.model is None:
+                self.stop()
+                if self.client is not None:
+                    await self.client.aclose()
+                    self.client = None
+
+    async def translate(
+        self,
+        model: str,
+        language: str,
+        bubbles: dict[str, str],
+        glossary: dict[str, str],
+        context: list[dict[str, str]],
+        target_lang: str = "en",
+    ) -> dict[str, str]:
+        await self.ensure(model)
+        spec = LLM_CATALOG[model]
+        options: dict = {"temperature": 0.1, "cache_prompt": True, "max_tokens": 1536}
+        if spec.disable_thinking:
+            options["chat_template_kwargs"] = {"enable_thinking": False}
+        tagged = None
+        requested = bubbles
+        if target_lang == "en":
+            page = _tagged_source(bubbles, glossary, context)
+            payload = {
+                **options,
+                "messages": [
+                    {"role": "system", "content": _translation_system_prompt(language, "en", tagged=True)},
+                    *_translation_few_shot(language, "en", tagged=True),
+                    {"role": "user", "content": page},
+                ],
+            }
+            content = await self._request_completion(payload)
+            if (translations := _parse_tagged_translations(content, bubbles)) is not None:
+                leaked = [key for key, text in translations.items() if HAN.search(text) or KANA.search(text)]
+                if not leaked:
+                    return translations
+                if len(leaked) * 2 < len(bubbles):
+                    tagged = translations
+                    requested = {key: bubbles[key] for key in leaked}
+
+        if tagged is not None:
+            system = (
+                "Translate ONLY these manga lines into pure natural English (Latin/ASCII letters only, zero "
+                "Chinese/Japanese/Kanji characters). Return valid JSON matching the exact IDs."
+            )
+            examples = []
+        else:
+            system = _translation_system_prompt(language, target_lang)
+            examples = _translation_few_shot(language, target_lang)
+        payload = {
+            "messages": [
+                {"role": "system", "content": system},
+                *examples,
+                {"role": "user", "content": compact({"glossary": glossary, "context": context, "bubbles": requested})},
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "translations",
+                    "strict": True,
+                    "schema": objects({identity: {"type": "string"} for identity in requested}),
+                },
+            },
+            **options,
+        }
+        if tagged is None:
+            translations = await self._request_translations(payload, requested)
+        else:
+            translations = tagged
+            with suppress(RuntimeError, ValueError, httpx.HTTPError):
+                translations.update(await self._request_translations(payload, requested))
+        if target_lang == "en":
+            for key, text in translations.items():
+                translations[key] = _TRAILING_CJK_GLOSS.sub("", text).strip() or text
+            leaked = [key for key, text in translations.items() if HAN.search(text) or KANA.search(text)]
+            if leaked and len(leaked) * 2 >= len(translations):
+                raise RuntimeError("llama-server returned CJK characters in English translations")
+            for key in leaked:
+                translations[key] = ""
+        return translations
+
+    async def _request_completion(self, payload: dict) -> str | None:
+        try:
+            reply = await self.client.post("/v1/chat/completions", json=payload)
+            reply.raise_for_status()
+        except httpx.RequestError:
+            self.stop()
+            raise
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code >= 500:
+                self.stop()
+            raise
+        try:
+            choice = reply.json()["choices"][0]
+            if choice.get("finish_reason") == "length" or choice["message"].get("refusal"):
+                return None
+            return choice["message"].get("content")
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            return None
+
+    async def _request_translations(self, payload: dict, bubbles: dict[str, str]) -> dict[str, str]:
+        content = await self._request_completion(payload)
+        if not isinstance(content, str):
+            raise RuntimeError("llama-server did not complete the page translation")
+        translations = json.loads(content)
+        if (
+            not isinstance(translations, dict)
+            or translations.keys() != bubbles.keys()
+            or not all(isinstance(value, str) and value.strip() for value in translations.values())
+        ):
+            raise RuntimeError("llama-server returned invalid bubble translations")
+        return translations
+
+
+class LiveVision:
+    def __init__(self, assets_root: Path, profile: HardwareProfile):
+        self.assets_root = Path(assets_root)
+        self.profile = profile
+        self.weights = self.assets_root / "models" / "vision"
+        self.upstream = self.assets_root / "vendor" / "manga-image-translator" / "manga_translator"
+        self.ctd = self.lama = self.mocr = self.ocr48px = self.bubble_detector = self.hayai = None
+
+    def _clear_cuda_cache(self):
+        torch = sys.modules.get("torch")
+        if torch is not None and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def has_bubble_detector(self) -> bool:
+        return BubbleDetector.has_weights(self.assets_root)
+
+    def load_bubble_detector(self):
+        if self.bubble_detector is None:
+            self.bubble_detector = BubbleDetector(
+                self.weights / BUBBLE_WEIGHTS,
+                device=self.profile.vision_device,
+                dtype=self.profile.vision_dtype,
+            )
+
+    def detect_bubbles(self, image):
+        self.load_bubble_detector()
+        return self.bubble_detector.detect(image)
+
+    def has_hayai(self) -> bool:
+        return HayaiOcrEngine.has_weights(self.assets_root)
+
+    def load_hayai(self):
+        if self.hayai is None:
+            if self.profile.preload_mode == "minimal" and self.ocr48px is not None:
+                self.ocr48px = None
+                self._clear_cuda_cache()
+            self.hayai = HayaiOcrEngine(
+                self.weights / HAYAI_WEIGHTS,
+                device=self.profile.vision_device,
+                dtype=self.profile.vision_dtype,
+            )
+
+    def read_hayai_batch(self, image, located):
+        if not located:
+            return {}
+        self.load_hayai()
+        reads = self.hayai.read_batch(image, [box for _, box in located])
+        return {index: text for (index, _), text in zip(located, reads)}
+
+    async def load_detector(self):
+        if self.ctd is None:
+            self.ctd = await load_ctd(self.upstream, self.weights, device=self.profile.vision_device)
+
+    async def detect(self, rgb):
+        await self.load_detector()
+        return await detect_ctd_regions(self.ctd, rgb, detect_size=self.profile.ctd_detect_size)
+
+    async def load_lama(self):
+        if self.lama is None:
+            import torch
+
+            await self.load_detector()
+            from manga_translator.inpainting.inpainting_lama_mpe import LamaLargeInpainter
+
+            class LocalLama(LamaLargeInpainter):
+                _MODEL_DIR, _MODEL_SUB_DIR = str(self.weights), ""
+
+            lama = LocalLama()
+            if not lama.is_downloaded():
+                raise FileNotFoundError(f"Missing LaMa weights in {self.weights}. Run setup.ps1.")
+            actual_device = resolve_device(torch, self.profile.vision_device)
+            with verified_torch_checkpoint(self.weights / "lama_large_512px.ckpt", LAMA_HASH):
+                await lama.load(actual_device)
+            self.lama = lama
+
+    @staticmethod
+    def inpainter_config(**settings):
+        from manga_translator.config import InpainterConfig
+
+        return InpainterConfig(**settings)
+
+    async def inpaint(self, *args):
+        await self.load_lama()
+        inference = asyncio.create_task(asyncio.to_thread(lambda: asyncio.run(self.lama.inpaint(*args))))
+        try:
+            return await asyncio.shield(inference)
+        except asyncio.CancelledError:
+            await asyncio.gather(inference, return_exceptions=True)
+            raise
+
+    def has_mocr(self) -> bool:
+        return (self.weights / "manga_ocr" / "pytorch_model.bin").is_file()
+
+    def load_mocr(self):
+        if self.mocr is None:
+            from manga_ocr import MangaOcr
+
+            model = self.weights / "manga_ocr"
+            if not model.is_dir():
+                raise FileNotFoundError(f"Missing MangaOCR weights in {model}")
+            force_cpu = self.profile.vision_device == "cpu"
+            self.mocr = MangaOcr(pretrained_model_name_or_path=str(model), force_cpu=force_cpu)
+
+    def read_ja(self, image, box):
+        self.load_mocr()
+        return self.mocr(image.crop(_expanded_box(box, *image.size, 3))).strip()
+
+    def has_ocr48px(self) -> bool:
+        return (self.weights / "ocr_ar_48px.ckpt").is_file() and (self.weights / "alphabet-all-v7.txt").is_file()
+
+    async def load_ocr48px(self, device: str | None = None):
+        if self.ocr48px is not None:
+            return
+        if not self.has_ocr48px():
+            raise FileNotFoundError(f"Missing ocr_ar_48px weights in {self.weights}. Run setup.ps1.")
+        import torch
+
+        if self.profile.preload_mode == "minimal" and self.hayai is not None:
+            self.hayai = None
+            self._clear_cuda_cache()
+
+        load_upstream_namespace(
+            self.upstream,
+            ("manga_translator", "manga_translator.detection", "manga_translator.inpainting", "manga_translator.ocr"),
+        )
+        for filename, expected in (("ocr_ar_48px.ckpt", OCR48_HASH), ("alphabet-all-v7.txt", OCR48_DICT_HASH)):
+            if sha256_file(self.weights / filename) != expected:
+                raise RuntimeError(f"OCR48 checksum mismatch: {filename}")
+
+        from manga_translator.ocr.model_48px import Model48pxOCR
+
+        class LocalOcr48px(Model48pxOCR):
+            _MODEL_DIR, _MODEL_SUB_DIR = str(self.weights), ""
+
+            def __init__(self):
+                super(Model48pxOCR, self).__init__()
+
+        ocr = LocalOcr48px()
+        actual_device = resolve_device(torch, device or self.profile.vision_device)
+        with verified_torch_checkpoint(self.weights / "ocr_ar_48px.ckpt", OCR48_HASH):
+            await ocr.load(actual_device)
+        self.ocr48px = ocr
+
+    async def read_48px_batch(self, rgb, regions, located) -> dict[int, str]:
+        await self.load_ocr48px()
+        from manga_translator.config import OcrConfig
+        from manga_translator.utils import Quadrilateral
+
+        image_height, image_width = rgb.shape[:2]
+        bubble_quads, all_quads = {}, []
+        for index, _ in located:
+            lines = getattr(regions[index], "lines", ())
+            quads = []
+            for line in lines:
+                points = np.asarray(line)
+                if points.size != 8:
+                    continue
+                quad = Quadrilateral(np.round(points).astype(np.int32).reshape(4, 2), "", 1.0)
+                x0, y0, x1, y1 = quad.xyxy
+                if max(x0, 0) >= min(x1, image_width) or max(y0, 0) >= min(y1, image_height):
+                    continue
+                if not cv2.isContourConvex(quad.pts) or quad.font_size <= 0:
+                    continue
+                quads.append(quad)
+            bubble_quads[index] = quads
+            all_quads.extend(quads)
+        if all_quads:
+            await self.ocr48px.recognize(rgb, all_quads, OcrConfig(prob=0.25))
+        return {index: "".join(quad.text for quad in bubble_quads.get(index, ())).strip() for index, _ in located}
+
+    def close(self):
+        self.ctd = self.lama = self.mocr = self.ocr48px = self.bubble_detector = self.hayai = None
+        self._clear_cuda_cache()
+
+
+def _detect_auto_language(reads, probes):
+    ja_score = zh_score = 0
+    for index, _ in probes:
+        text = reads.get(index, "")
+        hiragana = HIRAGANA.search(text)
+        length = len(normalize_sfx(text))
+        if hiragana and length >= 5:
+            return "ja"
+        if hiragana or (KANA.search(text) and not is_sfx_candidate(text, {})):
+            ja_score += 2 if length >= 5 else 1
+        elif HAN.search(text) and not KANA.search(text):
+            zh_score += 2 if len(HAN.findall(text)) >= 3 else 1
+    if zh_score > ja_score:
+        return "zh-Hans"
+    if ja_score:
+        return "ja"
+    return None
+
+
+def _page_colorfulness(rgb) -> float:
+    return float(np.mean(rgb.max(axis=2) - rgb.min(axis=2)))
+
+
+def _is_colorful_cover_title(rgb, raw_mask, region, box, ring_std, *, page_colorfulness=None) -> bool:
+    if getattr(region, "bubble_box", None) is not None or ring_std < RING_THRESHOLD:
+        return False
+    if page_colorfulness is None:
+        page_colorfulness = _page_colorfulness(rgb)
+    if page_colorfulness < 22.0:
+        return False
+    x0, y0, x1, y1 = box
+    if raw_mask is not None:
+        pixels = rgb[y0:y1, x0:x1][raw_mask[y0:y1, x0:x1] > 0]
+        if pixels.size >= 16 and np.median(pixels.max(axis=1) - pixels.min(axis=1)) >= 40.0:
+            return True
+    height, width = rgb.shape[:2]
+    return (x1 - x0) * (y1 - y0) >= 0.035 * width * height and ring_std >= 28.0
+
+
+def _lettering_bubble(bubble, region, size, language):
+    points = [np.asarray(line, dtype=np.float32).reshape(-1, 2) for line in region.lines]
+    polygon = None
+    if points:
+        hull = cv2.convexHull(np.concatenate(points)).reshape(-1, 2)
+        polygon = (hull.clip((0, 0), size) / size).tolist()
+    return {
+        "id": bubble["id"],
+        "text": bubble["text"],
+        "kind": "dialogue",
+        "box": [value / size[index % 2] for index, value in enumerate(bubble["box"])],
+        "ctd_polygon": polygon,
+        "ocr": "ocr48px_zh" if language == "zh-Hans" else "hayai_ja",
+        "bubble_box": getattr(region, "bubble_box", None),
+    }
+
+
+def _elapsed_ms(started: float) -> float:
+    return (perf_counter() - started) * 1000
+
+
+async def _timed(operation, *args, **kwargs):
+    started = perf_counter()
+    return await operation(*args, **kwargs), _elapsed_ms(started)
+
+
+def load_user_glossary(path: Path | None) -> dict[str, str]:
+    if path is None or not path.is_file():
+        return {}
+    raw = read_json(path)
+    if not isinstance(raw, dict):
+        return {}
+    if any(isinstance(val, dict) for val in raw.values()):
+        merged = {}
+        for section in ("characters", "terms", "sfx"):
+            part = raw.get(section, {})
+            if isinstance(part, dict):
+                for key, val in part.items():
+                    if isinstance(val, str):
+                        merged[key] = val
+                    elif isinstance(val, dict) and isinstance(val.get("name"), str):
+                        merged[key] = val["name"]
+        return merged
+    return {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
+
+
+class LiveEngine:
+    def __init__(
+        self,
+        assets_root: Path,
+        profile: HardwareProfile | None = None,
+        *,
+        glossary_path: Path | None = None,
+    ):
+        self.assets_root = Path(assets_root).resolve()
+        self.profile = profile or resolve_runtime_profile(self.assets_root)
+        self.vision = LiveVision(self.assets_root, self.profile)
+        self.llama = ResidentLlamaManager(self.assets_root, self.profile)
+        self.glossary_path = glossary_path
+        self.language = None
+        self.sfx_map: dict[str, str] = {}
+        self.en_sfx_map: dict[str, str] = {}
+        self.sfx_candidates: dict[str, str] = {}
+        self.vi_glossary: dict[str, str] = dict(DEFAULT_VI_GLOSSARY)
+        self.en_glossary: dict[str, str] = dict(DEFAULT_EN_GLOSSARY)
+
+    @property
+    def model(self) -> str | None:
+        return self.llama.model
+
+    async def start(self, preload: bool, language: str, model: str):
+        configure_local_env(self.assets_root, offline=True)
+        sfx_path = Path(__file__).resolve().parent / "lettering" / "sfx_dict.json"
+        self.sfx_map = build_sfx_map(read_json(sfx_path) if sfx_path.is_file() else {})
+        self.en_sfx_map = build_en_sfx_map()
+        self.sfx_candidates = {**self.sfx_map, **self.en_sfx_map}
+        custom_glossary = load_user_glossary(
+            self.glossary_path or (self.assets_root / "rules" / "glossary.json")
+        )
+        self.vi_glossary = {**DEFAULT_VI_GLOSSARY, **custom_glossary}
+        self.en_glossary = {**DEFAULT_EN_GLOSSARY, **custom_glossary}
+
+        if preload:
+            await self.vision.load_detector()
+            if self.vision.has_bubble_detector():
+                await asyncio.to_thread(self.vision.load_bubble_detector)
+            if self.profile.preload_mode in ("lazy_ocr", "full"):
+                await self.vision.load_lama()
+            if self.profile.preload_mode == "full":
+                has_hayai = self.vision.has_hayai()
+                if has_hayai:
+                    await asyncio.to_thread(self.vision.load_hayai)
+                if self.vision.has_ocr48px():
+                    await self.vision.load_ocr48px()
+                if language == "ja" and not has_hayai and self.vision.has_mocr():
+                    self.vision.load_mocr()
+            self.vision._clear_cuda_cache()
+            resolved = resolve_model(model, self.profile, self.assets_root)
+            await self.llama.ensure(resolved)
+
+    async def close(self):
+        try:
+            await self.llama.close()
+        finally:
+            self.vision.close()
+
+    @staticmethod
+    def vram() -> tuple[int, int]:
+        try:
+            output = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+                text=True,
+                timeout=2,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            readings = [tuple(map(int, line.split(","))) for line in output.splitlines() if line.strip()]
+            if readings and all(0 <= used <= total and total > 0 for used, total in readings):
+                used, total = map(sum, zip(*readings))
+                return used, total
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+
+        torch = sys.modules.get("torch")
+        if torch is None or not torch.cuda.is_initialized():
+            return 0, 0
+        try:
+            free, total = torch.cuda.mem_get_info()
+        except RuntimeError:
+            return 0, 0
+        return (total - free) // 2**20, total // 2**20
+
+    async def translate_page(
+        self,
+        image: Image.Image,
+        language: str,
+        mode: str,
+        model: str,
+        context: list[dict[str, str]],
+        sfx_mode: str = "replace",
+        target_lang: str = "en",
+        image_format: str = "WEBP",
+        image_quality: int = 88,
+    ) -> dict:
+        started = perf_counter()
+        sfx_map = self.en_sfx_map if target_lang == "en" else self.sfx_map
+        rgb = np.asarray(image)
+        stage_started = perf_counter()
+        regions, raw_mask = await self.vision.detect(rgb)
+        width, height = image.size
+        if getattr(self.vision, "has_bubble_detector", lambda: False)():
+            detections = await asyncio.to_thread(self.vision.detect_bubbles, image)
+            regions = group_regions_by_bubbles(regions, detections, width, height)
+        detect_ms = _elapsed_ms(stage_started)
+        if raw_mask is not None:
+            raw_mask = raw_mask.astype(np.uint8, copy=False)
+        located = []
+        for index, region in enumerate(regions):
+            box = clamped_box(region, width, height)
+            if box[0] < box[2] and box[1] < box[3]:
+                located.append((index, box))
+
+        rings = {}
+
+        def ring(index, box):
+            if index not in rings:
+                rings[index] = _ring_pixels(rgb, box, _region_mask(regions[index], box, raw_mask))
+            return rings[index]
+
+        def is_sfx_region(index, box, source):
+            region = regions[index]
+            if getattr(region, "bubble_box", None) is not None or not is_sfx_candidate(source, self.sfx_candidates):
+                return False
+            if getattr(region, "is_free_text", False) and lookup_sfx(source, self.sfx_candidates):
+                return True
+            pixels = ring(index, box)
+            return bool(pixels.size and pixels.std(axis=0).max() >= RING_THRESHOLD)
+
+        stage_started = perf_counter()
+        has_ocr48px = getattr(self.vision, "has_ocr48px", lambda: False)
+        if getattr(self.vision, "has_hayai", lambda: False)():
+            def dialogue_targets(candidates):
+                return [
+                    (index, box)
+                    for index, box in candidates
+                    if not getattr(regions[index], "is_free_text", False)
+                    and len(getattr(regions[index], "lines", ())) > 0
+                ]
+
+            if language == "zh-Hans" and has_ocr48px():
+                zh_targets = dialogue_targets(located)
+                reads = await self.vision.read_48px_batch(rgb, regions, zh_targets) if zh_targets else {}
+                hayai_targets = [(index, box) for index, box in located if not reads.get(index)]
+                if hayai_targets:
+                    reads.update(await asyncio.to_thread(self.vision.read_hayai_batch, image, hayai_targets))
+            else:
+                reads = await asyncio.to_thread(self.vision.read_hayai_batch, image, located)
+                if language == "auto":
+                    probes = [(index, box) for index, box in located if not is_sfx_region(index, box, reads.get(index, ""))]
+                    language = _detect_auto_language(reads, probes) or "ja"
+                    if language == "zh-Hans" and has_ocr48px():
+                        zh_targets = dialogue_targets(probes)
+                        if zh_targets:
+                            refined = await self.vision.read_48px_batch(rgb, regions, zh_targets)
+                            reads.update({index: text for index, text in refined.items() if HAN.search(text)})
+        elif has_ocr48px():
+            reads = await self.vision.read_48px_batch(rgb, regions, located)
+            if language == "auto":
+                probes = ((index, box) for index, box in located if not is_sfx_region(index, box, reads.get(index, "")))
+                language = _detect_auto_language(reads, probes) or ("zh-Hans" if any(HAN.search(t) for t in reads.values()) else "ja")
+        else:
+            language = "ja" if language == "auto" else language
+            reads = {index: await asyncio.to_thread(self.vision.read_ja, image, box) for index, box in located}
+        ocr_ms = _elapsed_ms(stage_started)
+
+        resolved_model = resolve_model(model, self.profile, self.assets_root)
+        bubbles, sources, dialogue, sfx_items, skip_indices = [], {}, [], [], set()
+        protected, unreadable = [], []
+        page_colorfulness = _page_colorfulness(rgb) if located else 0.0
+        for index, box in located:
+            source = reads.get(index, "")
+            normalized = normalize_sfx(source)
+            if not (HAN.search(normalized) or KANA.search(normalized)):
+                skip_indices.add(index)
+                unreadable.append(box)
+                continue
+            pixels = ring(index, box)
+            is_sfx = is_sfx_region(index, box, normalized)
+            if not is_sfx and _is_colorful_cover_title(
+                rgb,
+                raw_mask,
+                regions[index],
+                box,
+                float(pixels.std(axis=0).max()) if pixels.size else 0.0,
+                page_colorfulness=page_colorfulness,
+            ):
+                skip_indices.add(index)
+                protected.append(_expanded_box(box, width, height, 5))
+                continue
+            identity = f"b{index + 1:03d}"
+            bubble = {
+                "id": identity,
+                "box": list(box),
+                "text": "",
+                "vi": "",
+                "is_sfx": is_sfx,
+                "bg_color": np.median(pixels, axis=0).astype(int).tolist() if pixels.size else [255] * 3,
+            }
+            bubbles.append(bubble)
+            if not is_sfx:
+                sources[identity] = source
+                dialogue.append((bubble, regions[index]))
+                continue
+            x0, y0, x1, y1 = box
+            giant = (x1 - x0) * (y1 - y0) > 0.10 * width * height
+            style = "note" if sfx_mode == "replace" and giant else sfx_mode
+            bubble["sfx_mode"] = style
+            if style != "replace":
+                skip_indices.add(index)
+                protected.append(_expanded_box(box, width, height, 5))
+            if style != "keep":
+                sfx_items.append((bubble, regions[index]))
+                mapped = lookup_sfx(source, sfx_map) or ""
+                bubble["text"] = mapped
+                bubble["vi"] = mapped
+                if not mapped:
+                    sources[identity] = f"[SFX] {source}"
+
+        translations = {}
+        translate_ms = redraw_ms = typeset_ms = 0.0
+        glossary_entries = self.en_glossary if target_lang == "en" else self.vi_glossary
+        glossary = {term: value for term, value in glossary_entries.items() if any(term in src for src in sources.values())}
+        if mode == "web_redraw":
+            redraw = _timed(
+                redraw_hybrid,
+                rgb,
+                regions,
+                raw_mask,
+                self.vision,
+                self.vision.inpainter_config,
+                max_crop_size=self.profile.max_crop_size,
+                skip_boxes=skip_indices,
+                protected_boxes=protected,
+            )
+            if sources:
+                results = await asyncio.gather(
+                    _timed(self.llama.translate, resolved_model, language, sources, glossary, context, target_lang=target_lang),
+                    redraw,
+                    return_exceptions=True,
+                )
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+                (translations, translate_ms), ((repaired, _), redraw_ms) = results
+            else:
+                (repaired, _), redraw_ms = await redraw
+        elif sources:
+            translations, translate_ms = await _timed(
+                self.llama.translate, resolved_model, language, sources, glossary, context, target_lang=target_lang
+            )
+
+        for bubble in bubbles:
+            if bubble["id"] in translations:
+                translation = translations[bubble["id"]].strip()
+                if bubble["is_sfx"]:
+                    translation = re.sub(r"^(?:\[SFX\]\s*)+", "", translation, flags=re.IGNORECASE)
+                bubble["text"] = translation
+                bubble["vi"] = translation
+
+        image_base64 = None
+        warnings = {}
+        if mode == "web_redraw":
+            (image_base64, warnings), typeset_ms = await _timed(
+                asyncio.to_thread,
+                self._encode_image,
+                image,
+                repaired,
+                language,
+                dialogue,
+                protected,
+                unreadable,
+                sfx_items,
+                raw_mask,
+                target_lang=target_lang,
+                image_format=image_format,
+                image_quality=image_quality,
+            )
+        for bubble in bubbles:
+            if bubble["id"] in warnings:
+                bubble["render_warning"] = warnings[bubble["id"]]
+            x0, y0, x1, y1 = bubble["box"]
+            bubble["box"] = [round(x0 / width, 6), round(y0 / height, 6), round(x1 / width, 6), round(y1 / height, 6)]
+        self.language = language
+        context_out = [
+            {"src": sources[bubble["id"]], "text": bubble["text"], "vi": bubble["text"]}
+            for bubble, _ in dialogue[-10:]
+        ]
+        mime = "image/png" if image_format.upper() == "PNG" else "image/webp"
+        return {
+            "status": "ok",
+            "mode": mode,
+            "width": width,
+            "height": height,
+            "language": language,
+            "target_lang": target_lang,
+            "model": resolved_model,
+            "bubbles": bubbles,
+            "context_out": context_out,
+            "image_base64": image_base64,
+            "image_mime": mime if mode == "web_redraw" else None,
+            "render_warning": bool(warnings),
+            "render_warning_count": len(warnings),
+            "timings": {
+                "detect_ms": detect_ms,
+                "ocr_ms": ocr_ms,
+                "redraw_ms": redraw_ms,
+                "translate_ms": translate_ms,
+                "typeset_ms": typeset_ms,
+                "total_ms": _elapsed_ms(started),
+            },
+        }
+
+    def _encode_image(
+        self,
+        original: Image.Image,
+        repaired: np.ndarray,
+        language: str,
+        dialogue,
+        protected,
+        unreadable,
+        sfx_items=(),
+        raw_mask=None,
+        target_lang: str = "en",
+        image_format: str = "WEBP",
+        image_quality: int = 88,
+    ) -> tuple[str, dict[str, str]]:
+        rendered = Image.fromarray(repaired)
+        warnings: dict[str, str] = {}
+        occupied = []
+        size = original.size
+        replacements = [tuple(bubble["box"]) for bubble, _ in sfx_items if bubble["sfx_mode"] == "replace"]
+        blocked = [*protected, *unreadable, *replacements]
+
+        def restore(box, avoid=()):
+            overlaps = [other for other in avoid if intersection_area(box, other)]
+            mask = None
+            if overlaps:
+                x, y, right, bottom = box
+                mask = Image.new("L", (right - x, bottom - y), 255)
+                draw = ImageDraw.Draw(mask)
+                for x0, y0, x1, y1 in overlaps:
+                    draw.rectangle((x0 - x, y0 - y, x1 - x - 1, y1 - y - 1), fill=0)
+            rendered.paste(original.crop(box), box, mask)
+
+        if typeset.ROOT != self.assets_root:
+            typeset.ROOT = self.assets_root
+            typeset.coverage.cache_clear()
+            typeset.face.cache_clear()
+        if dialogue:
+            bubbles = [_lettering_bubble(bubble, region, size, language) for bubble, region in dialogue]
+            if target_lang == "en":
+                letter_english_page(rendered, repaired, bubbles, blocked)
+            else:
+                typeset.letter_page(rendered, bubbles, clean_plate=True, protected=blocked, unreadable=unreadable)
+            warnings = {bubble["id"]: str(bubble["render_warning"]) for bubble in bubbles if bubble.get("render_warning")}
+            for bubble in bubbles:
+                if bubble["id"] not in warnings:
+                    occupied.extend(bubble.get("layout", {}).get("ink_boxes", [pixel_box(bubble, size)]))
+            for bubble in bubbles:
+                identity = bubble["id"]
+                if target_lang != "en" and warnings.get(identity) in FALLBACK_WARNINGS and fit_live_fallback(
+                    rendered, repaired, bubble, occupied, blocked
+                ):
+                    del warnings[identity]
+            for bubble in bubbles:
+                if bubble["id"] in warnings:
+                    restore(_expanded_box(pixel_box(bubble, size), *size, 2), [*occupied, *replacements])
+        for box in protected:
+            restore(box)
+        if sfx_items:
+            failed = render_sfx_items(
+                rendered,
+                np.asarray(original),
+                raw_mask,
+                sfx_items,
+                occupied,
+                [*protected, *unreadable],
+                target_lang=target_lang,
+            )
+            for bubble, _ in sfx_items:
+                if bubble["id"] in failed:
+                    warnings[bubble["id"]] = "SFX did not fit"
+                    if bubble["sfx_mode"] == "replace":
+                        restore(tuple(bubble["box"]), occupied)
+        output = io.BytesIO()
+        fmt = image_format.upper()
+        if fmt == "PNG":
+            rendered.save(output, format="PNG", compress_level=1)
+        else:
+            rendered.save(output, format="WEBP", quality=image_quality, method=1)
+        return base64.b64encode(output.getvalue()).decode("ascii"), warnings
+
+
+def _decode_image(data: bytes) -> Image.Image:
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image.verify()
+        with Image.open(io.BytesIO(data)) as image:
+            return ImageOps.exif_transpose(image).convert("RGB")
+    except (OSError, ValueError, SyntaxError, EOFError, StructError, Image.DecompressionBombError) as error:
+        raise ValueError("Image is empty or corrupt") from error
+
+
+def _decode_and_hash(data: bytes) -> tuple[Image.Image, str]:
+    return _decode_image(data), sha256(data).hexdigest()
+
+
+async def _page_input(request):
+    if request.content_type == "application/json":
+        fields = await request.json()
+        if not isinstance(fields, dict) or not isinstance(fields.get("image_base64"), str):
+            raise ValueError("Expected image_base64 in a JSON object")
+        encoded = fields["image_base64"]
+        if encoded.startswith("data:"):
+            prefix, _, encoded = encoded.partition(",")
+            if not prefix.startswith("data:image/") or not prefix.endswith(";base64"):
+                raise ValueError("Invalid image data URL")
+        try:
+            return base64.b64decode(encoded, validate=True), fields
+        except ValueError as error:
+            raise ValueError("Invalid image_base64") from error
+    if request.content_type != "multipart/form-data":
+        raise ValueError("Expected application/json or multipart/form-data")
+    if request.content_length is not None and request.content_length > MAX_BODY:
+        raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY, actual_size=request.content_length)
+
+    fields, data, total = {}, b"", 0
+    async for part in await request.multipart():
+        if not isinstance(part, BodyPartReader) or not part.name:
+            raise ValueError("Expected named multipart fields")
+        body = bytearray()
+        while chunk := await part.read_chunk():
+            total += len(chunk)
+            if total > MAX_BODY:
+                raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY, actual_size=total)
+            body.extend(chunk)
+        if part.name == "image":
+            data = bytes(body)
+        else:
+            fields[part.name] = body.decode("utf-8")
+    if "context_json" in fields:
+        fields["context"] = json.loads(fields["context_json"])
+    return data, fields
+
+
+def _field(fields: dict, name: str, choices: tuple[str, ...], default: str) -> str:
+    value = fields.get(name, default)
+    if value not in choices:
+        raise ValueError(f"Invalid {name}; expected {' | '.join(choices)}")
+    return value
+
+
+def _context(fields: dict) -> list[dict[str, str]]:
+    pairs = fields.get("context", [])
+    if not isinstance(pairs, list):
+        raise ValueError("context must be a list of dialogue pairs")
+    normalized = []
+    for pair in pairs[-10:]:
+        if not isinstance(pair, dict) or not isinstance(pair.get("src"), str):
+            raise ValueError("context entries must contain a string 'src'")
+        translated = pair.get("text") if isinstance(pair.get("text"), str) else pair.get("vi")
+        if not isinstance(translated, str):
+            raise ValueError("context entries must contain a string 'text' or 'vi'")
+        normalized.append({"src": pair["src"], "text": translated})
+    return normalized
+
+
+@web.middleware
+async def cors(request, handler):
+    authority = re.fullmatch(r"(?:\[([^\[\]]+)\]|([^:\[\]]+))(?::[0-9]+)?", request.host)
+    hostname = (authority[1] or authority[2]).lower() if authority else ""
+    try:
+        loopback = hostname == "localhost" or ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        loopback = False
+    origin = request.headers.get("Origin")
+    origin_allowed = origin is None or LOCAL_ORIGIN.fullmatch(origin) is not None
+    if not loopback:
+        response = web.json_response({"error": "Non-loopback host denied"}, status=403)
+    elif request.method == "POST" and not origin_allowed:
+        response = web.json_response({"error": "Cross-site origin denied"}, status=403)
+    elif request.method == "OPTIONS":
+        response = web.Response(status=204)
+    else:
+        try:
+            response = await handler(request)
+        except web.HTTPException as error:
+            response = web.json_response(
+                {"error": error.reason},
+                status=error.status,
+                headers={name: value for name, value in error.headers.items() if name.lower() != "content-type"},
+            )
+        except Exception:
+            LOG.exception("Live request failed")
+            response = web.json_response({"error": "Live translation failed"}, status=500)
+    response.headers.add("Vary", "Origin")
+    if loopback and origin_allowed:
+        response.headers.update(CORS)
+        response.headers["Access-Control-Allow-Origin"] = origin or "*"
+    return response
+
+
+@dataclass
+class PageJob:
+    key: tuple[str, str, str, str, str, str, str]
+    image: Image.Image
+    context: list
+    future: asyncio.Future
+    priority: str
+    cache_generation: int
+    started: bool = False
+
+
+class LiveService:
+    def __init__(self, engine, language: str, model: str, preload: bool):
+        self.engine = engine
+        self.language, self.model, self.preload = language, model, preload
+        self.ready = False
+        self.queue: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=24)
+        self.sequence = count()
+        self.cache: OrderedDict = OrderedDict()
+        self.cache_generation = 0
+        self.inflight: dict = {}
+
+    async def lifecycle(self, app):
+        worker = None
+        try:
+            await self.engine.start(self.preload, self.language, self.model)
+            worker = asyncio.create_task(self.work(), name="everyweeb-gpu-worker")
+            self.ready = True
+            yield
+        finally:
+            self.ready = False
+            if worker is not None:
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
+            for job in self.inflight.values():
+                job.future.cancel()
+            self.inflight.clear()
+            await self.engine.close()
+
+    async def work(self):
+        while True:
+            _, _, job = await self.queue.get()
+            try:
+                if job.started or job.future.done():
+                    continue
+                job.started = True
+                _, _, language, mode, model, sfx_mode, target_lang = job.key
+                result = await self.engine.translate_page(
+                    job.image,
+                    language,
+                    mode,
+                    model,
+                    job.context,
+                    sfx_mode=sfx_mode,
+                    target_lang=target_lang,
+                )
+                result = {**result, "target_lang": target_lang}
+                if job.cache_generation == self.cache_generation:
+                    self.cache[job.key] = result
+                    if len(self.cache) > CACHE_SIZE:
+                        self.cache.popitem(last=False)
+                job.future.set_result(result)
+            except asyncio.CancelledError:
+                job.future.cancel()
+                raise
+            except Exception as error:
+                job.future.set_exception(error)
+                job.future.exception()
+            finally:
+                if job.future.done() and self.inflight.get(job.key) is job:
+                    self.inflight.pop(job.key, None)
+                self.queue.task_done()
+
+    async def health(self, request):
+        language = self.engine.language or ("ja" if self.language == "auto" else self.language)
+        used, total = await asyncio.to_thread(self.engine.vram)
+        profile = getattr(self.engine, "profile", PROFILES["rtx_8gb"])
+        assets_root = getattr(self.engine, "assets_root", ROOT)
+        installed = installed_models(assets_root)
+        active_model = self.engine.model or resolve_model(self.model, profile, assets_root)
+        return web.json_response(
+            {
+                "status": "ok",
+                "ready": self.ready,
+                "language": language,
+                "model": active_model,
+                "default_model": profile.default_model,
+                "profile": profile.name,
+                "backend": profile.llama_backend,
+                "models_available": list(LLM_CATALOG.keys()),
+                "models_installed": installed,
+                "vram_used_mb": used,
+                "vram_total_mb": total,
+                "cache_entries": len(self.cache),
+            }
+        )
+
+    async def clear_cache(self, request):
+        cleared = len(self.cache)
+        self.cache_generation += 1
+        self.cache.clear()
+        return web.json_response({"status": "ok", "cleared": cleared})
+
+    async def translate(self, request):
+        try:
+            data, fields = await _page_input(request)
+            language = _field(fields, "language", LANGUAGES, self.language)
+            mode = _field(fields, "mode", MODES, "web_redraw")
+            sfx_mode = _field(fields, "sfx_mode", SFX_MODES, "replace")
+            model = _field(fields, "model", MODEL_IDS, self.model)
+            target_lang = _field(fields, "target_lang", TARGET_LANGUAGES, "en")
+            priority = _field(fields, "priority", ("high", "prefetch"), "high")
+            context = _context(fields)
+            image_hash = fields.get("image_hash", "")
+            if not isinstance(image_hash, str):
+                raise ValueError("image_hash must be a string")
+            context_hash = sha256(compact(context).encode("utf-8")).hexdigest()
+            image, body_sha = await asyncio.to_thread(_decode_and_hash, data)
+        except (ValueError, BadHttpMessage, AssertionError) as error:
+            return web.json_response({"error": str(error) or "Invalid page request"}, status=400)
+
+        key = (body_sha, context_hash, language, mode, model, sfx_mode, target_lang)
+        if key in self.cache:
+            self.cache.move_to_end(key)
+            return web.json_response({**self.cache[key], "cached": True})
+        job = self.inflight.get(key)
+        is_new = job is None
+        if is_new or (priority == "high" and job.priority == "prefetch" and not job.started):
+            if is_new:
+                future = asyncio.get_running_loop().create_future()
+                job = PageJob(key, image, context, future, priority, self.cache_generation)
+            try:
+                self.queue.put_nowait((0 if priority == "high" else 1, next(self.sequence), job))
+            except asyncio.QueueFull:
+                if is_new:
+                    return web.json_response({"error": "Server queue full"}, status=503)
+            else:
+                job.priority = priority
+                self.inflight[key] = job
+        result = await asyncio.shield(job.future)
+        return web.json_response({**result, "cached": False})
+
+
+def create_app(
+    engine=None,
+    *,
+    default_lang: str = "auto",
+    default_model: str = "auto",
+    preload_models: bool = False,
+    assets_root: Path | None = None,
+    profile_name: str = "auto",
+    backend: str = "auto",
+    glossary_path: Path | None = None,
+):
+    if engine is None:
+        root = Path(assets_root or os.environ.get("EVERYWEEB_ROOT") or ROOT).resolve()
+        profile = resolve_runtime_profile(root, override_profile=profile_name, override_backend=backend)
+        engine = LiveEngine(root, profile=profile, glossary_path=glossary_path)
+    service = LiveService(engine, default_lang, default_model, preload_models)
+    app = web.Application(client_max_size=MAX_BODY, middlewares=[cors])
+    app[SERVICE_KEY] = service
+    app.cleanup_ctx.append(service.lifecycle)
+    app.router.add_get("/health", service.health)
+    app.router.add_post("/v1/cache/clear", service.clear_cache)
+    app.router.add_post("/v1/translate-page", service.translate)
+    return app
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--default-lang", choices=LANGUAGES, default="auto")
+    parser.add_argument("--default-model", choices=MODEL_IDS, default="auto")
+    parser.add_argument("--profile", choices=("auto", *PROFILES.keys()), default="auto")
+    parser.add_argument("--backend", choices=("auto", "cuda-12.4", "cuda-13.5", "vulkan"), default="auto")
+    parser.add_argument("--glossary", type=Path)
+    parser.add_argument("--preload-models", action="store_true")
+    parser.add_argument("--assets-root", type=Path)
+    args = parser.parse_args()
+    try:
+        loopback = ipaddress.ip_address(args.host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        parser.error("--host must be a loopback IP address")
+    app = create_app(
+        default_lang=args.default_lang,
+        default_model=args.default_model,
+        preload_models=args.preload_models,
+        assets_root=args.assets_root,
+        profile_name=args.profile,
+        backend=args.backend,
+        glossary_path=args.glossary,
+    )
+    loop = asyncio.new_event_loop()
+    stopping = False
+
+    def exit_server():
+        nonlocal stopping
+        if stopping:
+            return
+        stopping = True
+        raise web.GracefulExit()
+
+    def handle_signal(signum, frame):
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(exit_server)
+
+    previous = {sig: signal.signal(sig, handle_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        web.run_app(
+            app,
+            host=args.host,
+            port=args.port,
+            loop=loop,
+            handle_signals=False,
+            handler_cancellation=True,
+            shutdown_timeout=5,
+        )
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+if __name__ == "__main__":
+    main()

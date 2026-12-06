@@ -1,0 +1,148 @@
+/* Everyweeb overlay layer. !important keeps reader stylesheets from breaking alignment. */
+everyweeb-layer {
+  display: block;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  pointer-events: none !important;
+  box-sizing: border-box !important;
+}
+
+everyweeb-layer > img.everyweeb-overlay-img {
+  display: block !important;
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  transform: none !important;
+  filter: none !important;
+  transition: none !important;
+  animation: none !important;
+  pointer-events: none !important;
+  visibility: hidden !important;
+}
+
+everyweeb-layer > img.everyweeb-overlay-img.everyweeb-ready {
+  visibility: visible !important;
+}
+
+everyweeb-layer > img.everyweeb-overlay-img.everyweeb-hidden {
+  visibility: hidden !important;
+}
+
+everyweeb-layer > .everyweeb-badge {
+  position: absolute !important;
+  top: 8px !important;
+  right: 8px !important;
+  display: flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  padding: 4px 9px !important;
+  border: 1px solid rgba(148, 163, 184, 0.35) !important;
+  border-radius: 999px !important;
+  background: rgba(15, 23, 32, 0.9) !important;
+  color: #e8edf2 !important;
+  font: 600 12px/16px "Segoe UI", system-ui, sans-serif !important;
+  letter-spacing: normal !important;
+  text-transform: none !important;
+  white-space: nowrap !important;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: auto !important;
+  transition: opacity 0.15s ease, visibility 0.15s ease;
+}
+
+everyweeb-layer > .everyweeb-badge:empty {
+  display: none !important;
+}
+
+everyweeb-layer > .everyweeb-badge.everyweeb-badge-pending,
+everyweeb-layer > .everyweeb-badge.everyweeb-badge-error,
+everyweeb-layer > .everyweeb-badge.everyweeb-flash,
+everyweeb-layer > .everyweeb-badge:hover,
+everyweeb-layer.everyweeb-hover > .everyweeb-badge {
+  opacity: 1;
+  visibility: visible;
+}
+
+everyweeb-layer > .everyweeb-badge::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #4ade80;
+}
+
+everyweeb-layer > .everyweeb-badge-pending::before {
+  background: #fbbf24;
+  animation: everyweeb-pulse 1s ease-in-out infinite alternate;
+}
+
+everyweeb-layer > .everyweeb-badge.everyweeb-badge-warn::before {
+  background: #fbbf24;
+}
+
+everyweeb-layer > .everyweeb-badge-error::before {
+  background: #f87171;
+}
+
+everyweeb-layer .everyweeb-tooltip {
+  position: absolute !important;
+  top: 100% !important;
+  right: 0 !important;
+  display: none !important;
+  flex-direction: column !important;
+  align-items: flex-end !important;
+  gap: 8px !important;
+  width: max-content !important;
+  max-width: 240px !important;
+  padding: 10px !important;
+  border: 1px solid rgba(248, 113, 113, 0.5) !important;
+  border-radius: 8px !important;
+  background: #0f1720 !important;
+  font-weight: 400 !important;
+  white-space: normal !important;
+  text-align: right !important;
+}
+
+everyweeb-layer > .everyweeb-badge-error:hover > .everyweeb-tooltip,
+everyweeb-layer > .everyweeb-badge-error:focus-within > .everyweeb-tooltip {
+  display: flex !important;
+}
+
+everyweeb-layer .everyweeb-retry {
+  margin: 0 !important;
+  padding: 4px 12px !important;
+  border: 0 !important;
+  border-radius: 6px !important;
+  background: #f59e5b !important;
+  color: #1a1208 !important;
+  font: 600 12px/16px "Segoe UI", system-ui, sans-serif !important;
+  cursor: pointer !important;
+}
+
+@keyframes everyweeb-pulse {
+  from { opacity: 0.35; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  everyweeb-layer > .everyweeb-badge,
+  everyweeb-layer > .everyweeb-badge-pending::before {
+    animation: none;
+    transition: none !important;
+  }
+}
+
+@media print {
+  everyweeb-layer > .everyweeb-badge {
+    display: none !important;
+  }
+}

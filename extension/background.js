@@ -1,0 +1,464 @@
+// Everyweeb service worker: settings defaults, local server calls, and translation queue.
+
+const DEFAULT_SETTINGS = {
+  serverUrl: "http://127.0.0.1:8765",
+  autoEnabledByHost: {},
+  language: "auto",
+  model: "auto",
+  sfxMode: "replace",
+  targetLang: "en",
+};
+
+const MAX_CONCURRENT = 2;
+const MAX_QUEUE = 6;
+const HEALTH_TIMEOUT_MS = 3000;
+const CLEAR_TIMEOUT_MS = 10000;
+const IMAGE_TIMEOUT_MS = 30000;
+const TRANSLATE_TIMEOUT_MS = 180000;
+const MAX_IMAGE_BYTES = 40 * 1024 * 1024;
+const KEEPALIVE_MS = 20000;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
+
+const queue = [];
+const activeJobs = new Set();
+const tabGeneration = new Map();
+let activeCount = 0;
+let sequence = 0;
+let keepAliveTimer = null;
+let nextRuleId = 10000;
+
+function t(key, subs = [], fallback = "") {
+  const value = chrome.i18n?.getMessage?.(key, Array.isArray(subs) ? subs.map(String) : [String(subs)]);
+  return value || fallback || key;
+}
+
+chrome.runtime.onInstalled.addListener(async () => {
+  const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
+  const missing = {};
+  for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
+    if (stored[key] === undefined) missing[key] = value;
+  }
+  if (Object.keys(missing).length) await chrome.storage.local.set(missing);
+});
+
+async function getServerUrl() {
+  const { serverUrl } = await chrome.storage.local.get({ serverUrl: DEFAULT_SETTINGS.serverUrl });
+  let url;
+  try {
+    url = new URL(serverUrl);
+  } catch {
+    throw new Error(t("errInvalidServerUrl"));
+  }
+  if (url.protocol !== "http:" || !LOOPBACK_HOSTS.has(url.hostname)) {
+    throw new Error(t("errLoopbackOnly"));
+  }
+  return url.origin + url.pathname.replace(/\/+$/, "");
+}
+
+function combineSignals(signalA, timeoutMs) {
+  if (!signalA) return AbortSignal.timeout(timeoutMs);
+  if (AbortSignal.any) return AbortSignal.any([signalA, AbortSignal.timeout(timeoutMs)]);
+  const controller = new AbortController();
+  if (signalA.aborted) {
+    controller.abort(signalA.reason);
+    return controller.signal;
+  }
+  const onAbort = () => controller.abort(signalA.reason);
+  const timer = setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), timeoutMs);
+  signalA.addEventListener("abort", onAbort, { once: true });
+  controller.signal.addEventListener(
+    "abort",
+    () => {
+      clearTimeout(timer);
+      signalA.removeEventListener("abort", onAbort);
+    },
+    { once: true }
+  );
+  return controller.signal;
+}
+
+async function callServer(path, options, timeoutMs, signal) {
+  const base = await getServerUrl();
+  let response;
+  try {
+    response = await fetch(base + path, { ...options, redirect: "error", signal: combineSignals(signal, timeoutMs) });
+  } catch (error) {
+    if (error.name === "TimeoutError") throw new Error(t("errTimeout"));
+    throw new Error(t("errServerUnreachable"));
+  }
+  let body = null;
+  try {
+    body = await response.json();
+  } catch {
+    // Non-JSON bodies are reported through the status check below.
+  }
+  if (!response.ok) {
+    const detail = body && (body.error || body.message || body.detail);
+    const statusText = t("errServerStatus", [response.status], `Server error ${response.status}`);
+    throw new Error(`${statusText}${detail ? `: ${detail}` : ""}`);
+  }
+  if (!body) throw new Error(t("errUnreadableResponse"));
+  return body;
+}
+
+function bytesToBase64(bytes) {
+  const chunkSize = 0x8000;
+  const chunks = [];
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    chunks.push(String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkSize)));
+  }
+  return btoa(chunks.join(""));
+}
+
+function dataUrlToBytes(value) {
+  let payload = value;
+  if (value.startsWith("data:")) {
+    const comma = value.indexOf(",");
+    if (comma < 0) throw new Error(t("errImageFetchFailed"));
+    payload = value.slice(comma + 1);
+    if (!/;base64$/i.test(value.slice(0, comma))) {
+      throw new Error(t("errImageFetchFailed"));
+    }
+  }
+  const binary = atob(payload);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function parseHttpUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:" ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+function isBlockedIPv4([a, b]) {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+}
+
+function expandIPv6(address) {
+  let canonical;
+  try {
+    canonical = new URL(`http://[${address}]/`).hostname.slice(1, -1);
+  } catch {
+    return null;
+  }
+  const [head, tail] = canonical.split("::");
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  const fill = tail === undefined ? [] : Array(8 - left.length - right.length).fill("0");
+  return [...left, ...fill, ...right].map((group) => parseInt(group, 16));
+}
+
+function isBlockedImageHost(hostname) {
+  const host = String(hostname || "")
+    .toLowerCase()
+    .replace(/\.+$/, "")
+    .replace(/^\[(.*)\]$/, "$1")
+    .replace(/\.+$/, "");
+  if (!host || host === "localhost" || /\.(localhost|local|internal)$/.test(host)) return true;
+
+  if (host.includes(":")) {
+    const groups = expandIPv6(host);
+    if (!groups) return true;
+    const zeros = (count) => groups.slice(0, count).every((group) => group === 0);
+    if (zeros(7) && groups[7] <= 1) return true;
+    if ((groups[0] & 0xfe00) === 0xfc00 || (groups[0] & 0xffc0) === 0xfe80) return true;
+    if (zeros(5) && groups[5] === 0xffff) {
+      return isBlockedIPv4([groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff]);
+    }
+    return false;
+  }
+
+  const labels = host.split(".");
+  if (!/^(\d+|0x[0-9a-f]*)$/.test(labels[labels.length - 1])) return false;
+  const plain = labels.length === 4 && labels.every((l) => /^(0|[1-9]\d{0,2})$/.test(l) && Number(l) <= 255);
+  return !plain || isBlockedIPv4(labels.map(Number));
+}
+
+async function fetchImageBytes(imageUrl, { credentials = "omit", cache = "force-cache", signal } = {}) {
+  const parsedUrl = parseHttpUrl(imageUrl);
+  if (!parsedUrl) throw new Error("unsupported image URL");
+  if (isBlockedImageHost(parsedUrl.hostname)) throw new Error(`blocked image host ${parsedUrl.hostname}`);
+  const response = await fetch(imageUrl, {
+    credentials,
+    cache,
+    signal: signal || AbortSignal.timeout(IMAGE_TIMEOUT_MS),
+  });
+  const finalUrl = parseHttpUrl(response.url);
+  if (!finalUrl || isBlockedImageHost(finalUrl.hostname)) throw new Error("blocked redirect target");
+  if (!response.ok) {
+    throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
+  }
+  const type = response.headers.get("content-type") || "";
+  if (type.startsWith("text/")) {
+    throw Object.assign(new Error(`unexpected content type ${type}`), { textResponse: true });
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (!bytes.length) throw new Error("empty body");
+  return bytes;
+}
+
+async function withReferer(imageUrl, referer, task) {
+  const ruleId = nextRuleId++;
+  const raw = imageUrl.href.split("#")[0];
+  const special = raw.search(/[|*]/);
+  const urlFilter = special >= 0 ? `|${raw.slice(0, special)}*` : `|${raw}|`;
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [ruleId],
+      addRules: [
+        {
+          id: ruleId,
+          priority: 1,
+          condition: {
+            urlFilter,
+            requestDomains: [imageUrl.hostname],
+            resourceTypes: ["xmlhttprequest", "other", "image"],
+            tabIds: [chrome.tabs.TAB_ID_NONE],
+          },
+          action: { type: "modifyHeaders", requestHeaders: [{ header: "Referer", operation: "set", value: referer }] },
+        },
+      ],
+    });
+    return await task();
+  } finally {
+    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
+  }
+}
+
+async function downloadImage(imageUrl, senderTabUrl, jobSignal) {
+  const image = parseHttpUrl(imageUrl);
+  const page = parseHttpUrl(senderTabUrl);
+  const credentials = image && page && image.origin === page.origin ? "include" : "omit";
+  const attempt = (options) =>
+    fetchImageBytes(imageUrl, { ...options, signal: combineSignals(jobSignal, IMAGE_TIMEOUT_MS) });
+  try {
+    return await attempt({ credentials });
+  } catch (error) {
+    const refused = error.status === 401 || error.status === 403;
+    if (jobSignal.aborted || !(refused || error.textResponse)) throw error;
+    const retry = { credentials, cache: "reload" };
+    if (page && chrome.declarativeNetRequest?.updateSessionRules) {
+      return withReferer(image, `${page.origin}/`, () => attempt(retry));
+    }
+    throw error;
+  }
+}
+
+async function loadImageBytes({ imageUrl, fallbackBase64 }, senderTabUrl, signal) {
+  if (fallbackBase64) return dataUrlToBytes(fallbackBase64);
+  if (/^https?:/i.test(imageUrl || "")) {
+    try {
+      return await downloadImage(imageUrl, senderTabUrl, signal);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      console.warn("[Everyweeb] image fetch failed:", error.message);
+    }
+  }
+  const failure = new Error(t("errImageFetchFailed"));
+  failure.code = "IMAGE_FETCH_FAILED";
+  throw failure;
+}
+
+async function translate(job) {
+  const { signal } = job.controller;
+  const bytes = await loadImageBytes(job.payload, job.senderTabUrl, signal);
+  if (bytes.length > MAX_IMAGE_BYTES) throw new Error(t("errImageTooLarge"));
+  const imageHash = await sha256Hex(bytes);
+  const { language, model, context, sfxMode, targetLang } = job.payload;
+  const result = await callServer(
+    "/v1/translate-page",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        image_base64: bytesToBase64(bytes),
+        language: language || "auto",
+        target_lang: ["vi", "en"].includes(targetLang) ? targetLang : DEFAULT_SETTINGS.targetLang,
+        mode: "web_redraw",
+        model: model || DEFAULT_SETTINGS.model,
+        sfx_mode: ["replace", "note", "keep"].includes(sfxMode) ? sfxMode : "replace",
+        image_hash: imageHash,
+        priority: job.priority,
+        context: Array.isArray(context) ? context.slice(-10) : [],
+      }),
+    },
+    TRANSLATE_TIMEOUT_MS,
+    signal
+  );
+  if (result.status !== "ok") {
+    throw new Error(result.error || result.message || t("errTranslateFailed"));
+  }
+  return result;
+}
+
+function updateKeepAlive() {
+  if (activeCount > 0 && !keepAliveTimer) {
+    keepAliveTimer = setInterval(() => chrome.runtime.getPlatformInfo(() => {}), KEEPALIVE_MS);
+  } else if (activeCount === 0 && keepAliveTimer) {
+    clearInterval(keepAliveTimer);
+    keepAliveTimer = null;
+  }
+}
+
+function takeNextJob() {
+  if (!queue.length) return null;
+  let best = 0;
+  for (let i = 1; i < queue.length; i++) {
+    const better =
+      (queue[i].priority === "high" && queue[best].priority !== "high") ||
+      (queue[i].priority === queue[best].priority && queue[i].seq < queue[best].seq);
+    if (better) best = i;
+  }
+  return queue.splice(best, 1)[0];
+}
+
+function drain() {
+  while (activeCount < MAX_CONCURRENT) {
+    const job = takeNextJob();
+    if (!job) break;
+    activeCount++;
+    activeJobs.add(job);
+    translate(job)
+      .then(
+        (result) => job.respond({ ok: true, result }),
+        (error) => job.respond({ ok: false, error: error.message, code: error.code })
+      )
+      .finally(() => {
+        activeJobs.delete(job);
+        activeCount--;
+        updateKeepAlive();
+        drain();
+      });
+  }
+  updateKeepAlive();
+}
+
+function dropJobs(predicate) {
+  for (let i = queue.length - 1; i >= 0; i--) {
+    if (predicate(queue[i])) {
+      const [job] = queue.splice(i, 1);
+      job.respond({ ok: false, dropped: true });
+    }
+  }
+  for (const job of activeJobs) {
+    if (!job.controller.signal.aborted && predicate(job)) {
+      job.respond({ ok: false, dropped: true });
+      job.controller.abort();
+    }
+  }
+}
+
+function trimQueue() {
+  while (queue.length > MAX_QUEUE) {
+    let oldest = -1;
+    for (let i = 0; i < queue.length; i++) {
+      if (queue[i].priority === "prefetch" && (oldest < 0 || queue[i].seq < queue[oldest].seq)) {
+        oldest = i;
+      }
+    }
+    if (oldest < 0) return;
+    const [job] = queue.splice(oldest, 1);
+    job.respond({ ok: false, dropped: true });
+  }
+}
+
+function enqueue(payload, tabId, senderTabUrl, sendResponse) {
+  let responded = false;
+  const respond = (value) => {
+    if (responded) return;
+    responded = true;
+    sendResponse(value);
+  };
+  const generation = payload.frameGeneration;
+  if (tabGeneration.get(tabId) !== generation) {
+    tabGeneration.set(tabId, generation);
+    dropJobs((job) => job.tabId === tabId && job.generation !== generation);
+  }
+  queue.push({
+    payload,
+    tabId,
+    senderTabUrl,
+    controller: new AbortController(),
+    generation,
+    requestId: payload.requestId,
+    priority: payload.priority === "prefetch" ? "prefetch" : "high",
+    seq: ++sequence,
+    respond,
+  });
+  drain();
+  trimQueue();
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabGeneration.delete(tabId);
+  dropJobs((job) => job.tabId === tabId);
+});
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message !== "object") return false;
+  const tabId = sender.tab ? sender.tab.id : message.tabId;
+  const reply = (promise) => {
+    promise.then(
+      (data) => sendResponse({ ok: true, data }),
+      (error) => sendResponse({ ok: false, error: error.message })
+    );
+    return true;
+  };
+  const forbid = () => {
+    sendResponse({ ok: false, error: "Forbidden" });
+    return false;
+  };
+
+  switch (message.type) {
+    case "HEALTH_CHECK":
+      if (sender.tab) return forbid();
+      return reply(callServer("/health", { cache: "no-store" }, HEALTH_TIMEOUT_MS));
+    case "CLEAR_CACHE":
+      if (sender.tab) return forbid();
+      return reply(callServer("/v1/cache/clear", { method: "POST" }, CLEAR_TIMEOUT_MS));
+    case "TRANSLATE_IMAGE":
+      enqueue(message, tabId, sender.tab?.url || "", sendResponse);
+      return true;
+    case "SET_PRIORITY": {
+      const job = queue.find((j) => j.tabId === tabId && j.requestId === message.requestId);
+      if (job) job.priority = message.priority === "prefetch" ? "prefetch" : "high";
+      sendResponse({ ok: true });
+      return false;
+    }
+    case "CANCEL_REQUESTS": {
+      if (!Array.isArray(message.requestIds)) {
+        sendResponse({ ok: false, error: "Invalid requestIds" });
+        return false;
+      }
+      const ids = new Set(message.requestIds);
+      dropJobs((job) => job.tabId === tabId && ids.has(job.requestId));
+      sendResponse({ ok: true });
+      return false;
+    }
+    case "CANCEL_STALE":
+      tabGeneration.set(tabId, message.frameGeneration);
+      dropJobs((job) => job.tabId === tabId && job.generation !== message.frameGeneration);
+      sendResponse({ ok: true });
+      return false;
+    default:
+      return false;
+  }
+});
