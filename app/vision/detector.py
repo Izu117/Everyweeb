@@ -398,7 +398,7 @@ class HayaiOcrEngine:
             )
             self.processor = processor_cls(image_processor=image_processor, tokenizer=tokenizer)
 
-    def read_batch(self, image, boxes):
+    def read_batch(self, image, boxes, *, batch_size: int = 32):
         width, height = image.size
         crops = [image.crop(_clamp((x0 - 4, y0 - 4, x1 + 4, y1 + 4), width, height)) for x0, y0, x1, y1 in boxes]
         if not crops:
@@ -407,7 +407,7 @@ class HayaiOcrEngine:
             crops,
             self.processor,
             max_patches="auto",
-            batch_size=32,
+            batch_size=max(1, batch_size),
             escalate=False,
             max_new_tokens=128,
         )

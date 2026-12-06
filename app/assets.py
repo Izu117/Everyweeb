@@ -21,7 +21,7 @@ from app.profiles import (
     OFL_FONTS,
     VISION_ASSETS,
 )
-from app.runtime import ROOT
+from app.runtime import ROOT, load_local_config, save_local_config
 
 
 def hf_url(repo: str, revision: str, filename: str) -> str:
@@ -147,8 +147,12 @@ def install_llama(root: Path, backend: str, *, allow_vulkan_fallback: bool = Tru
         exe = _llama_executable(llama_dir)
         if exe.is_file() and _probe_llama_device(exe, candidate):
             marker.write_text(candidate + "\n", encoding="utf-8")
+            saved = load_local_config(root)
+            if saved.get("llama_backend") != candidate:
+                saved["llama_backend"] = candidate
+                save_local_config(saved, root=root)
             if candidate != backend:
-                print(f"[llama.cpp] Fell back from {backend} to {candidate}.", flush=True)
+                print(f"[llama.cpp] Fell back from {backend} to {candidate} (updated config.local.json).", flush=True)
             return candidate
         last_error = f"llama-server failed device probe for {candidate}"
         print(f"[llama.cpp] Warning: {last_error}", flush=True)

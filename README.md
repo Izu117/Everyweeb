@@ -1,8 +1,14 @@
 # Everyweeb
 
+[![CI](https://github.com/Izu117/Everyweeb/actions/workflows/ci.yml/badge.svg)](https://github.com/Izu117/Everyweeb/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Izu117/Everyweeb?color=f59e5b)](https://github.com/Izu117/Everyweeb/releases/latest)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
 **100% Local Live Manga Translator for NVIDIA GTX & RTX GPUs** — read Japanese and Chinese manga directly in Chrome, Edge, or Brave, or batch-translate chapter folders offline with zero cloud APIs.
 
 [English](README.md) · [Tiếng Việt](README.vi.md) · [Download Release](https://github.com/Izu117/Everyweeb/releases/latest) · [Extension Guide](extension/README.md) · [Licenses](THIRD_PARTY_LICENSES.md)
+
+![Everyweeb Before and After Demo](docs/demo-before-after.png)
 
 ---
 
@@ -45,7 +51,7 @@
 - [uv](https://docs.astral.sh/uv/) (recommended, auto-installs portable Python 3.11) **or** Python 3.11+ on `PATH`
 
 ### 1. Download & Install
-1. Download **`Everyweeb-v1.0.0-Windows.zip`** from the [Latest Release](https://github.com/Izu117/Everyweeb/releases/latest) *(or clone this repo)* and extract it to a folder (e.g., `C:\Everyweeb`).
+1. Download **`Everyweeb-v1.0.1-Windows.zip`** from the [Latest Release](https://github.com/Izu117/Everyweeb/releases/latest) *(or clone this repo)* and extract it to a folder (e.g., `C:\Everyweeb`).
 2. Double-click **`Install.bat`**, or run in PowerShell:
 
 ```powershell

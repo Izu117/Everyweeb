@@ -49,14 +49,32 @@ if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
         Invoke-Checked uv @('--no-config', 'venv', '--managed-python', '--python', '3.11.11', '--seed', '.venv')
     } else {
         Write-Host '[1/6] Creating isolated Python environment via system Python...' -ForegroundColor Yellow
+        $created = $false
         $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
-        $sysPython = Get-Command python -ErrorAction SilentlyContinue
         if ($pyLauncher) {
-            Invoke-Checked py @('-3.11', '-m', 'venv', '.venv')
-        } elseif ($sysPython) {
-            Invoke-Checked python @('-m', 'venv', '.venv')
-        } else {
-            throw 'Python 3.11+ or uv is required. Install uv (https://docs.astral.sh/uv/) or Python 3.11 and re-run setup.ps1.'
+            foreach ($ver in @('-3.11', '-3.12')) {
+                & py $ver --version *> $null
+                if ($LASTEXITCODE -eq 0) {
+                    Invoke-Checked py @($ver, '-m', 'venv', '.venv')
+                    $created = $true
+                    break
+                }
+            }
+        }
+        if (-not $created) {
+            $sysPython = Get-Command python -ErrorAction SilentlyContinue
+            if ($sysPython) {
+                $verText = (& python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Trim()
+                if ($verText -in @('3.11', '3.12')) {
+                    Invoke-Checked python @('-m', 'venv', '.venv')
+                    $created = $true
+                } else {
+                    throw "Found Python $verText, but Everyweeb requires Python 3.11 or 3.12 (recommended: install uv from https://docs.astral.sh/uv/ so setup.ps1 provisions Python 3.11 automatically)."
+                }
+            }
+        }
+        if (-not $created) {
+            throw 'Python 3.11/3.12 or uv is required. Install uv (https://docs.astral.sh/uv/) or Python 3.11 and re-run setup.ps1.'
         }
     }
 }

@@ -28,9 +28,10 @@ __pycache__/
 *.tmp
 *.part
 
-# Images (keep only extension icons)
+# Images (keep extension icons and README demo assets)
 *.png
 !extension/icons/icon*.png
+!docs/*.png
 *.jpg
 *.jpeg
 *.webp

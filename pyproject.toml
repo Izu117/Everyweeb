@@ -1,6 +1,6 @@
 [project]
 name = "everyweeb"
-version = "1.0.0"
+version = "1.0.1"
 description = "100% local live manga translator for NVIDIA GTX and RTX GPUs (browser extension + folder CLI)."
 readme = "README.md"
 license = { text = "GPL-3.0-or-later" }
@@ -23,6 +23,8 @@ dependencies = [
     "pydantic>=2.10,<3",
     "networkx==3.4.2",
     "colorama==0.4.6",
+    "py3langid==0.2.2",
+    "PyYAML>=6.0,<7",
     "requests>=2.32.4,<3",
     "tqdm>=4.67,<5",
     "packaging>=24",

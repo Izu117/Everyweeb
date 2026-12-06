@@ -49,12 +49,23 @@ class AssetsTests(unittest.TestCase):
                 probed.append(backend)
                 return backend == "vulkan"
 
+            from app.hardware import GpuInfo, resolve_runtime_profile
+            from app.runtime import save_local_config
+
+            save_local_config({"profile": "mid_6gb", "llama_backend": "cuda-12.4"}, root=root)
             with patch.object(assets, "download_file", side_effect=fake_download), \
                     patch.object(assets, "_probe_llama_device", side_effect=fake_probe):
                 active = assets.install_llama(root, "cuda-12.4", allow_vulkan_fallback=True)
             self.assertEqual(active, "vulkan")
             self.assertEqual(probed, ["cuda-12.4", "vulkan"])
             self.assertEqual((root / "vendor" / "llama" / ".backend").read_text(encoding="utf-8").strip(), "vulkan")
+            # Confirm config.local.json was synced so server disables CUDA-only FlashAttn flags.
+            fake_gpu = GpuInfo("NVIDIA GeForce GTX 1660", 6144, 500, "560.94", (7, 5))
+            with patch("app.hardware.probe_nvidia_smi", return_value=fake_gpu):
+                profile = resolve_runtime_profile(root)
+            self.assertEqual(profile.llama_backend, "vulkan")
+            self.assertFalse(profile.flash_attn)
+            self.assertIsNone(profile.kv_cache_type)
 
     def test_all_llama_backend_archives_have_64hex_sha256(self):
         for backend, archives in LLAMA_BACKENDS.items():

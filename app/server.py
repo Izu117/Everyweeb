@@ -604,7 +604,8 @@ class LiveVision:
         if not located:
             return {}
         self.load_hayai()
-        reads = self.hayai.read_batch(image, [box for _, box in located])
+        batch_size = 8 if self.profile.preload_mode == "minimal" else (16 if self.profile.preload_mode == "lazy_ocr" else 32)
+        reads = self.hayai.read_batch(image, [box for _, box in located], batch_size=batch_size)
         return {index: text for (index, _), text in zip(located, reads)}
 
     async def load_detector(self):

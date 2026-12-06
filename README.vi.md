@@ -1,8 +1,13 @@
 # Everyweeb (Hướng dẫn Tiếng Việt)
 
+[![CI](https://github.com/Izu117/Everyweeb/actions/workflows/ci.yml/badge.svg)](https://github.com/Izu117/Everyweeb/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Izu117/Everyweeb?color=f59e5b)](https://github.com/Izu117/Everyweeb/releases/latest)
+
 **Công cụ dịch truyện tranh trực tiếp 100% cục bộ cho GPU NVIDIA GTX & RTX** — dịch manga Nhật và Trung ngay trên trình duyệt Chrome/Edge/Brave hoặc dịch nhanh cả thư mục truyện tại máy, không gửi ảnh lên máy chủ ngoài.
 
 [English](README.md) · [Tiếng Việt](README.vi.md) · [Tải bản phát hành (Release)](https://github.com/Izu117/Everyweeb/releases/latest) · [Giấy phép bên thứ ba](THIRD_PARTY_LICENSES.md)
+
+![Minh họa trước và sau khi dịch bằng Everyweeb](docs/demo-before-after.png)
 
 ---
 
@@ -22,7 +27,7 @@
 ## Cài đặt nhanh 1-Click (Windows)
 
 1. Yêu cầu: Windows 10/11 64-bit, GPU NVIDIA (nên dùng driver mới; driver cũ tự chuyển Vulkan), và [uv](https://docs.astral.sh/uv/) (khuyên dùng) hoặc Python 3.11+.
-2. Tải **`Everyweeb-v1.0.0-Windows.zip`** tại mục [Releases (Bản phát hành mới nhất)](https://github.com/Izu117/Everyweeb/releases/latest), giải nén ra một thư mục bất kỳ (ví dụ `C:\Everyweeb`), rồi nhấp đúp **`Install.bat`** hoặc chạy PowerShell:
+2. Tải **`Everyweeb-v1.0.1-Windows.zip`** tại mục [Releases (Bản phát hành mới nhất)](https://github.com/Izu117/Everyweeb/releases/latest), giải nén ra một thư mục bất kỳ (ví dụ `C:\Everyweeb`), rồi nhấp đúp **`Install.bat`** hoặc chạy PowerShell:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
