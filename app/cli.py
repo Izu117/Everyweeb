@@ -48,6 +48,8 @@ async def translate_folder(
     profile_name: str = "auto",
     backend: str = "auto",
     glossary_path: Path | None = None,
+    external_llm_url: str | None = None,
+    external_llm_model: str | None = None,
 ) -> dict:
     input_dir = input_dir.resolve()
     output_dir = output_dir.resolve()
@@ -65,7 +67,13 @@ async def translate_folder(
     if engine is None:
         root = Path(assets_root or ROOT).resolve()
         profile = resolve_runtime_profile(root, override_profile=profile_name, override_backend=backend)
-        engine = LiveEngine(root, profile=profile, glossary_path=glossary_path)
+        engine = LiveEngine(
+            root,
+            profile=profile,
+            glossary_path=glossary_path,
+            external_llm_url=external_llm_url,
+            external_llm_model=external_llm_model,
+        )
 
     context: list[dict[str, str]] = []
     glossary: dict[str, str] = {}
@@ -142,8 +150,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("input_dir", type=Path, help="Folder containing manga page images")
     parser.add_argument("-o", "--output", type=Path, help="Destination folder (default: output/<chapter>_<lang>)")
     parser.add_argument("--lang", choices=LANGUAGES, default="auto", help="Source language (auto, ja, zh-Hans)")
-    parser.add_argument("--target-lang", choices=TARGET_LANGUAGES, default="en", help="Target language (en, vi)")
+    parser.add_argument(
+        "--target-lang",
+        choices=TARGET_LANGUAGES,
+        default="en",
+        help=f"Target language ({', '.join(TARGET_LANGUAGES)})",
+    )
     parser.add_argument("--model", choices=MODEL_IDS, default="auto", help="GGUF model ID or auto")
+    parser.add_argument("--llm-url", help="Optional local loopback OpenAI-compatible URL (Ollama/LM Studio)")
+    parser.add_argument("--llm-model", help="Model name on the local external LLM endpoint")
     parser.add_argument("--sfx-mode", choices=SFX_MODES, default="replace", help="SFX handling mode")
     parser.add_argument("--format", choices=("png", "webp"), default="png", help="Output image format")
     parser.add_argument("--quality", type=int, default=90, help="WebP quality (1–100)")
@@ -172,6 +187,8 @@ def main(argv: list[str] | None = None) -> None:
                 profile_name=args.profile,
                 backend=args.backend,
                 glossary_path=args.glossary,
+                external_llm_url=args.llm_url,
+                external_llm_model=args.llm_model,
             )
         )
         print(f"Done: {summary['pages_total']} page(s) saved to {summary['output_dir']}", flush=True)

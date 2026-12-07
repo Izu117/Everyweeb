@@ -18,4 +18,7 @@ Local manga translation extension for Chrome, Edge, and Brave. Automatically tra
 - **Smart 5-page prefetch & background chapter pre-translation**: Translates visible pages first, prefetches up to 5 upcoming pages (including lazy-loaded long strips and JS gallery readers), and lets you pre-translate the full chapter in the background (up to 2 concurrent pages, even when the tab is hidden).
 - **Auto chapter glossary & instant tab cache**: Remembers character names across pages in a series (`sessionStorage`), reuses per-tab cache entries immediately even as glossary/context grow, and automatically clears a tab's server RAM cache when the tab closes.
 - **`<canvas>` reader support**: Detects painted/scrambled `<canvas>` manga readers with debounced content signatures, automatically clears stale overlays on page turns, and falls back to visible-tab cropping for CORS-tainted canvases.
+- **8 Target Languages**: Translate into English, Vietnamese, Spanish, Brazilian Portuguese, Indonesian, French, German, or Russian.
+- **Study Mode (Hover X-Ray)**: Enable Study Mode in the popup (or hold `Shift` anytime) and hover any bubble to inspect/select the raw Japanese or Chinese OCR text (Yomitan-compatible) with 1-click Copy.
+- **BYO Local LLM (Ollama / LM Studio)**: Expand **Local LLM** in the popup footer to connect to an existing loopback Ollama (`127.0.0.1:11434`) or LM Studio (`127.0.0.1:1234`) server with 1-click model detection.
 - **Instant toggle**: Press `Alt+V` (or use the popup button) to compare original vs. translated pages.

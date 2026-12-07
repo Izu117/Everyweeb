@@ -7,7 +7,12 @@ const DEFAULT_SETTINGS = {
   model: "auto",
   sfxMode: "replace",
   targetLang: "en",
+  llmUrl: "",
+  llmModel: "",
+  studyMode: false,
 };
+
+const TARGET_LANGUAGES = new Set(["en", "vi", "es", "pt-BR", "id", "fr", "de", "ru"]);
 
 const MAX_CONCURRENT = 2;
 const MAX_QUEUE = 18;
@@ -366,28 +371,35 @@ async function translate(job) {
   const bytes = await loadImageBytes(job.payload, job.senderTabUrl, signal);
   if (bytes.length > MAX_IMAGE_BYTES) throw new Error(t("errImageTooLarge"));
   const imageHash = await sha256Hex(bytes);
-  const { language, model, context, sfxMode, targetLang } = job.payload;
+  const { language, model, context, sfxMode, targetLang, llmUrl, llmModel } = job.payload;
   const sessionId = await getTabSessionId(job.tabId);
   translatedTabs.add(job.tabId);
   persistTabSessions();
+  const requestBody = {
+    image_base64: bytesToBase64(bytes),
+    language: language || "auto",
+    target_lang: TARGET_LANGUAGES.has(targetLang) ? targetLang : DEFAULT_SETTINGS.targetLang,
+    mode: "web_redraw",
+    model: model || DEFAULT_SETTINGS.model,
+    sfx_mode: ["replace", "note", "keep"].includes(sfxMode) ? sfxMode : "replace",
+    image_hash: imageHash,
+    priority: job.priority,
+    context: Array.isArray(context) ? context.slice(-10) : [],
+    glossary: sanitizeGlossary(job.payload.glossary),
+    session_id: sessionId,
+  };
+  if (typeof llmUrl === "string" && llmUrl.trim()) {
+    requestBody.llm_url = llmUrl.trim();
+    if (typeof llmModel === "string" && llmModel.trim()) {
+      requestBody.llm_model = llmModel.trim();
+    }
+  }
   const result = await callServer(
     "/v1/translate-page",
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        image_base64: bytesToBase64(bytes),
-        language: language || "auto",
-        target_lang: ["vi", "en"].includes(targetLang) ? targetLang : DEFAULT_SETTINGS.targetLang,
-        mode: "web_redraw",
-        model: model || DEFAULT_SETTINGS.model,
-        sfx_mode: ["replace", "note", "keep"].includes(sfxMode) ? sfxMode : "replace",
-        image_hash: imageHash,
-        priority: job.priority,
-        context: Array.isArray(context) ? context.slice(-10) : [],
-        glossary: sanitizeGlossary(job.payload.glossary),
-        session_id: sessionId,
-      }),
+      body: JSON.stringify(requestBody),
     },
     TRANSLATE_TIMEOUT_MS,
     signal
@@ -542,6 +554,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case "HEALTH_CHECK":
       if (sender.tab) return forbid();
       return reply(callServer("/health", { cache: "no-store" }, HEALTH_TIMEOUT_MS));
+    case "LIST_EXTERNAL_MODELS": {
+      if (sender.tab) return forbid();
+      const query = encodeURIComponent(String(message.url || "").trim());
+      return reply(callServer(`/v1/external-models?url=${query}`, { cache: "no-store" }, CLEAR_TIMEOUT_MS));
+    }
     case "CLEAR_CACHE":
       if (sender.tab) return forbid();
       return reply(

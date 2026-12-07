@@ -36,16 +36,20 @@ INK = "#111111"
 HALO_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
 
 
-def active_dialogue_font(root: Path | None = None) -> str:
-    """Resolve dialogue font: env override -> custom-dialogue.ttf -> bundled OFL default."""
+def active_dialogue_font(root: Path | None = None, *, target_lang: str = "en") -> str:
+    """Resolve dialogue font: env override -> custom-dialogue.ttf -> script-matched OFL default."""
     fonts_dir = (Path(root) if root else ROOT) / "fonts"
     env_font = os.environ.get("EVERYWEEB_DIALOGUE_FONT", "").strip()
     if env_font and (fonts_dir / env_font).is_file():
         return env_font
-    for candidate in ("custom-dialogue.ttf", DEFAULT_DIALOGUE_FONT, SECONDARY_DIALOGUE_FONT, "Nunito.ttf"):
+    if target_lang == "ru":
+        candidates = ("custom-dialogue.ttf", "Nunito.ttf", SYMBOL_FALLBACK, DEFAULT_DIALOGUE_FONT)
+    else:
+        candidates = ("custom-dialogue.ttf", DEFAULT_DIALOGUE_FONT, SECONDARY_DIALOGUE_FONT, "Nunito.ttf")
+    for candidate in candidates:
         if (fonts_dir / candidate).is_file():
             return candidate
-    return DEFAULT_DIALOGUE_FONT
+    return "Nunito.ttf" if target_lang == "ru" else DEFAULT_DIALOGUE_FONT
 
 
 def _font_path(file: str) -> Path:
@@ -103,8 +107,8 @@ class LetteringFace:
             draw.text((x + advance, y), segment, fill=fill, font=font, anchor="ls", stroke_width=stroke, stroke_fill=fill)
 
 
-def font_for(text: str, style: str = "dialogue") -> str | None:
-    main = active_dialogue_font()
+def font_for(text: str, style: str = "dialogue", *, family: str | None = None) -> str | None:
+    main = family or active_dialogue_font()
     codepoints = {ord(char) for char in text if not char.isspace()}
     return main if codepoints <= coverage(main) | coverage(SYMBOL_FALLBACK) else None
 

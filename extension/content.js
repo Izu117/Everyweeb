@@ -36,9 +36,13 @@
     model: "auto",
     sfxMode: "replace",
     targetLang: "en",
+    llmUrl: "",
+    llmModel: "",
+    studyMode: false,
   };
   let autoEnabled = false;
   let showOriginal = false;
+  let shiftHeld = false;
   let generation = Date.now();
   let requestSequence = 0;
   let scanTimer = null;
@@ -251,8 +255,10 @@
       canvasPendingSig: null,
       canvasSettleTimer: null,
       contextOut: [],
+      bubbles: [],
       layer: null,
       overlay: null,
+      studyLayer: null,
       badge: null,
     };
     records.set(img, record);
@@ -447,6 +453,8 @@
       language: settings.language,
       targetLang: settings.targetLang || "en",
       model: settings.model || "auto",
+      llmUrl: settings.llmUrl || "",
+      llmModel: settings.llmModel || "",
       sfxMode: settings.sfxMode || "replace",
       priority,
       context,
@@ -707,6 +715,8 @@
     if (record.requestId !== requestId) return;
     record.status = "done";
     record.contextOut = Array.isArray(result.context_out) ? result.context_out.slice(-CONTEXT_LIMIT) : [];
+    record.bubbles = Array.isArray(result.bubbles) ? result.bubbles : [];
+    renderStudyBubbles(record);
     overlay.classList.add("everyweeb-ready");
     const total = !result.cached && result.timings?.total_ms ? result.timings.total_ms : elapsedMs;
     const seconds = (total / 1000).toFixed(1);
@@ -752,9 +762,14 @@
     const badge = document.createElement("span");
     badge.className = "everyweeb-badge";
 
-    layer.append(overlay, badge);
+    const studyLayer = document.createElement("div");
+    studyLayer.className = "everyweeb-study-layer";
+
+    layer.classList.toggle("everyweeb-study-on", Boolean(settings.studyMode || shiftHeld));
+    layer.append(overlay, studyLayer, badge);
     record.layer = layer;
     record.overlay = overlay;
+    record.studyLayer = studyLayer;
     record.badge = badge;
 
     if (!record.listenerController) {
@@ -779,7 +794,66 @@
 
   function removeLayer(record) {
     record.layer?.remove();
-    record.layer = record.overlay = record.badge = null;
+    record.layer = record.overlay = record.studyLayer = record.badge = null;
+  }
+
+  function updateStudyClass() {
+    const active = Boolean((settings.studyMode || shiftHeld) && !showOriginal);
+    for (const record of records.values()) {
+      record.layer?.classList.toggle("everyweeb-study-on", active);
+    }
+  }
+
+  function renderStudyBubbles(record) {
+    const container = record.studyLayer;
+    if (!container) return;
+    container.replaceChildren();
+    const list = Array.isArray(record.bubbles) ? record.bubbles : [];
+    for (const bubble of list) {
+      const rawSrc = typeof bubble?.src === "string" ? bubble.src.trim() : "";
+      const box = Array.isArray(bubble?.box) && bubble.box.length === 4 ? bubble.box : null;
+      if (!rawSrc || !box) continue;
+      const [x0, y0, x1, y1] = box;
+      const w = Math.max(0.02, Math.min(1, x1) - Math.max(0, x0));
+      const h = Math.max(0.02, Math.min(1, y1) - Math.max(0, y0));
+      const hotspot = document.createElement("div");
+      hotspot.className = "everyweeb-study-box";
+      if (y0 < 0.22) hotspot.classList.add("everyweeb-study-below");
+      hotspot.style.left = `${(Math.max(0, x0) * 100).toFixed(3)}%`;
+      hotspot.style.top = `${(Math.max(0, y0) * 100).toFixed(3)}%`;
+      hotspot.style.width = `${(w * 100).toFixed(3)}%`;
+      hotspot.style.height = `${(h * 100).toFixed(3)}%`;
+
+      const card = document.createElement("div");
+      card.className = "everyweeb-study-card";
+      const head = document.createElement("div");
+      head.className = "everyweeb-study-head";
+      const title = document.createElement("span");
+      title.textContent = t("studyOriginalLabel");
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "everyweeb-study-copy";
+      copyBtn.textContent = t("btnCopy");
+      copyBtn.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        navigator.clipboard?.writeText(rawSrc).catch(() => {});
+        copyBtn.textContent = t("btnCopied");
+        setTimeout(() => {
+          copyBtn.textContent = t("btnCopy");
+        }, 1200);
+      });
+      head.append(title, copyBtn);
+
+      const srcText = document.createElement("p");
+      srcText.className = "everyweeb-study-src";
+      srcText.textContent = rawSrc;
+
+      card.append(head, srcText);
+      hotspot.append(card);
+      container.append(hotspot);
+    }
+    updateStudyClass();
   }
 
   function setBadge(record, state, label, detail) {
@@ -1078,6 +1152,8 @@
       language: settings.language,
       targetLang: settings.targetLang || "en",
       model: settings.model || "auto",
+      llmUrl: settings.llmUrl || "",
+      llmModel: settings.llmModel || "",
       sfxMode: settings.sfxMode || "replace",
       priority: "prefetch",
       precacheOnly: true,
@@ -1285,6 +1361,7 @@
     for (const record of records.values()) {
       record.overlay?.classList.toggle("everyweeb-hidden", value);
     }
+    updateStudyClass();
   }
 
   function setAutoEnabled(value) {
@@ -1388,7 +1465,18 @@
       resetGlossary();
       loadGlossary();
     }
-    if (changes.language || changes.targetLang || changes.model || changes.sfxMode || changes.serverUrl) {
+    if (changes.studyMode) {
+      updateStudyClass();
+    }
+    if (
+      changes.language ||
+      changes.targetLang ||
+      changes.model ||
+      changes.llmUrl ||
+      changes.llmModel ||
+      changes.sfxMode ||
+      changes.serverUrl
+    ) {
       urlRecords.clear();
       bumpGeneration();
       Array.from(records.values()).forEach(untrack);
@@ -1400,6 +1488,10 @@
   window.addEventListener(
     "keydown",
     (event) => {
+      if (event.key === "Shift" && !shiftHeld) {
+        shiftHeld = true;
+        updateStudyClass();
+      }
       if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.code !== "KeyV") return;
       if (!Array.from(records.values()).some((record) => record.layer)) return;
       event.preventDefault();
@@ -1408,6 +1500,24 @@
     },
     true
   );
+
+  window.addEventListener(
+    "keyup",
+    (event) => {
+      if (event.key === "Shift" && shiftHeld) {
+        shiftHeld = false;
+        updateStudyClass();
+      }
+    },
+    true
+  );
+
+  window.addEventListener("blur", () => {
+    if (shiftHeld) {
+      shiftHeld = false;
+      updateStudyClass();
+    }
+  });
 
   const isOwnNode = (node) => node.nodeType === 1 && Boolean(node.closest(LAYER_TAG));
 

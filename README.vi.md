@@ -13,19 +13,24 @@
 
 [English](README.md) · [Tiếng Việt](README.vi.md) · [Tải bản phát hành (Release)](https://github.com/Izu117/Everyweeb/releases/latest) · [Giấy phép bên thứ ba](THIRD_PARTY_LICENSES.md)
 
-![Minh họa trước và sau khi dịch bằng Everyweeb](docs/demo-before-after.png)
+![Minh họa trước và sau khi dịch thật bằng Everyweeb](docs/demo-before-after.png)
+
+![Minh họa đa ngôn ngữ Everyweeb](docs/demo-multilang.png)
 
 ---
 
 ## Tính năng chính
 
-- **100% Cục bộ & Riêng tư**: Toàn bộ nhận diện bóng thoại, OCR, xóa chữ và dịch bằng LLM chạy hoàn toàn trên `127.0.0.1`.
+- **100% Cục bộ & Miễn phí mãi mãi**: Toàn bộ nhận diện bóng thoại, OCR, xóa chữ và dịch bằng LLM chạy hoàn toàn trên `127.0.0.1`, không tải ảnh lên máy chủ ngoài, không tốn tiền API.
+- **8 Ngôn ngữ đích tích hợp sẵn**: Dịch manga Nhật (`JA`) và Trung (`ZH`) sang **Tiếng Anh (`en`)**, **Tiếng Việt (`vi`)**, **Tây Ban Nha (`es`)**, **Bồ Đào Nha (`pt-BR`)**, **Indonesia (`id`)**, **Pháp (`fr`)**, **Đức (`de`)** và **Nga (`ru`)**.
+- **Dùng `llama-server` tích hợp HOẶC nối thẳng Ollama / LM Studio sẵn có**: Có sẵn Ollama (`http://127.0.0.1:11434/v1`) hoặc LM Studio (`http://127.0.0.1:1234/v1`)? Chọn ngay trong popup extension (khóa chặt loopback cục bộ, khỏi tải trùng thêm 5 GB GGUF).
+- **Chế độ học — Hover X-Ray (Soi nguyên văn)**: Bật **Chế độ học** (hoặc giữ **`Shift`**) rồi rê chuột vào từng bóng thoại đã dịch để xem/bôi đen chữ gốc Nhật/Trung (tương thích trực tiếp với Yomitan) + nút **Chép** 1 bấm.
 - **Tự chọn cấu hình cho cả GTX lẫn RTX**: Tự nhận diện VRAM (`4–24+ GB`), kiến trúc GPU (`GTX 1060/1650/1660` cho tới `RTX 20/30/40/50`), tự chọn wheel PyTorch (`cu124` giữ hỗ trợ Pascal `sm_61`, `cu128` cho RTX 50xx `sm_120`), tự tắt FlashAttention trên Pascal/Vulkan và tự động dự phòng sang **Vulkan** nếu driver CUDA cũ.
-- **Dual-OCR + Redraw thông minh**:
+- **Dual-OCR + Redraw siêu nhanh** (*đo thật trên RTX 5070 Ti: OCR ~70 ms, xóa bóng trắng ~17 ms, trọn trang 2.0–3.1 giây*):
   - **RT-DETR-v2** + **CTD** gộp cột thoại trong bóng chính xác.
   - **Hayai OCR v2.7** cho thoại Nhật/SFX kết hợp **`ocr_ar_48px`** cho thoại Trung phồn/giản thể.
   - Xóa nhanh lòng bóng trắng (không gọi LaMa, giữ sắc nét viền đen) và chỉ vá LaMa cục bộ cho nền họa tiết/screentone.
-- **Tiện ích trình duyệt đa ngôn ngữ tự động**: Mặc định tiếng Anh và **tự động chuyển sang tiếng Việt** nếu trình duyệt của bạn đặt ngôn ngữ tiếng Việt. Hỗ trợ bật riêng theo từng trang web, tải trước 5 trang kế tiếp, **Dịch trước cả bộ (Nền)** (hỗ trợ ảnh lazy-load & trình đọc JS gallery), **Auto Chapter Glossary**, tự động xóa RAM cache khi đóng tab, hỗ trợ trình đọc **`<canvas>`** và phím tắt **`Alt+V`** để đối chiếu bản gốc/bản dịch.
+- **Tiện ích trình duyệt đa ngôn ngữ tự động**: Mặc định tiếng Anh và **tự động chuyển sang tiếng Việt** nếu trình duyệt đặt tiếng Việt. Hỗ trợ bật riêng theo từng trang web, tải trước 5 trang kế tiếp, **Dịch trước cả bộ (Nền)** (hỗ trợ ảnh lazy-load & trình đọc JS gallery), **Auto Chapter Glossary**, tự động xóa RAM cache khi đóng tab, hỗ trợ trình đọc **`<canvas>`** và phím tắt **`Alt+V`** đối chiếu bản gốc/bản dịch.
 - **CLI dịch thư mục gọn**: Dùng chung nhân Live để dịch nguyên chương truyện trên ổ cứng.
 
 ---
@@ -33,7 +38,7 @@
 ## Cài đặt nhanh 1-Click (Windows)
 
 1. Yêu cầu: Windows 10/11 64-bit, GPU NVIDIA (nên dùng driver mới; driver cũ tự chuyển Vulkan), và [uv](https://docs.astral.sh/uv/) (khuyên dùng) hoặc Python 3.11+.
-2. Tải **`Everyweeb-v1.1.0-Windows.zip`** tại mục [Releases (Bản phát hành mới nhất)](https://github.com/Izu117/Everyweeb/releases/latest), giải nén ra một thư mục bất kỳ (ví dụ `C:\Everyweeb`), rồi nhấp đúp **`Install.bat`** hoặc chạy PowerShell:
+2. Tải **`Everyweeb-v1.2.0-Windows.zip`** tại mục [Releases (Bản phát hành mới nhất)](https://github.com/Izu117/Everyweeb/releases/latest), giải nén ra một thư mục bất kỳ (ví dụ `C:\Everyweeb`), rồi nhấp đúp **`Install.bat`** hoặc chạy PowerShell:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1

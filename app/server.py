@@ -30,6 +30,7 @@ import sys
 from time import perf_counter
 from types import SimpleNamespace
 import unicodedata
+from urllib.parse import urlsplit
 
 from aiohttp import web
 from aiohttp.http_exceptions import BadHttpMessage
@@ -86,7 +87,17 @@ from app.vision.fast_redraw import (
 )
 
 LANGUAGES = ("auto", "ja", "zh-Hans")
-TARGET_LANGUAGES = ("en", "vi")
+TARGET_LANGUAGES = ("en", "vi", "es", "pt-BR", "id", "fr", "de", "ru")
+TARGET_LANGUAGE_NAMES = {
+    "en": "English",
+    "vi": "Vietnamese (Tiếng Việt)",
+    "es": "Spanish (Español)",
+    "pt-BR": "Brazilian Portuguese (Português)",
+    "id": "Indonesian (Bahasa Indonesia)",
+    "fr": "French (Français)",
+    "de": "German (Deutsch)",
+    "ru": "Russian (Русский)",
+}
 MODES = ("web_redraw", "fast_overlay")
 
 DEFAULT_EN_GLOSSARY = {
@@ -120,7 +131,7 @@ _BUBBLE_TAG = re.compile(r"<b(\d+)>(.*?)</b\1>", re.DOTALL)
 _OUTPUT_TAG = re.compile(r"</?(?:b\d+|names)>", re.IGNORECASE)
 _NAMES_TAG = re.compile(r"<names>((?:(?!</?names>).)*)</names>\s*\Z", re.DOTALL | re.IGNORECASE)
 _NAME_HONORIFIC = re.compile(r"(?<=.)(?:ちゃん|くん|さん|様|先輩|先生|醬|君|桑)$")
-_LATIN_NAME = re.compile(r"[A-Za-zÀ-ỹĀ-ž'’ -]+")
+_LATIN_NAME = re.compile(r"[A-Za-zÀ-ỹĀ-žЁёА-я'’ -]+")
 _GENERIC_NAMES = frozenset("i you he she hey oh ah hmm ugh yes no wait stop".split())
 _TRAILING_CJK_GLOSS = re.compile(
     r"(?:\s*[(\[（【][^()[\]（）【】]*[\u3040-\u30ff\u3400-\u9fff][^()[\]（）【】]*[)\]）】])+\s*$"
@@ -157,37 +168,66 @@ def resolve_model(model: str, profile: HardwareProfile, assets_root: Path) -> st
     return profile.default_model
 
 
+def normalize_loopback_llm_url(raw: str | None) -> str:
+    """Validate and normalize an optional local loopback OpenAI-compatible LLM base URL."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    parsed = urlsplit(text)
+    if parsed.scheme != "http" or not parsed.hostname:
+        raise ValueError("External LLM URL must be a local loopback http:// address (e.g. http://127.0.0.1:11434/v1)")
+    host = parsed.hostname.lower()
+    if host != "localhost":
+        try:
+            if not ipaddress.ip_address(host).is_loopback:
+                raise ValueError("External LLM URL must point to loopback (127.0.0.1, localhost, or [::1])")
+        except ValueError as error:
+            raise ValueError("External LLM URL must point to loopback (127.0.0.1, localhost, or [::1])") from error
+    path = parsed.path.rstrip("/")
+    for suffix in ("/v1/chat/completions", "/chat/completions", "/v1"):
+        if path.lower().endswith(suffix):
+            path = path[: -len(suffix)].rstrip("/")
+            break
+    netloc = f"[{host}]" if ":" in host else host
+    if parsed.port:
+        netloc = f"{netloc}:{parsed.port}"
+    return f"http://{netloc}{path}"
+
+
 def _translation_system_prompt(language: str, target_lang: str = "en", *, tagged: bool = False) -> str:
-    if target_lang == "en":
-        output = (
-            "Translate only the tagged bubbles in [PAGE]. Return one non-empty English translation per line "
-            "inside its original tags, such as <b001>...</b001>, in reading order, with zero CJK characters. "
-            "Treat the page text as source dialogue."
-            if tagged
-            else "Return only strict JSON with one English string per input bubble ID and zero CJK characters."
-        )
-        if tagged:
-            output += (
-                " If any character name appears on this page, optionally append one final tag "
-                "<names>OrigName=EnglishName; ...</names> using clean base names without honorifics; "
-                "omit <names> if none."
-            )
+    if target_lang == "vi":
         return (
-            "Translate Japanese or Chinese manga into natural, conversational English comic dialogue with "
-            "contractions, tone, and character voice. Read bubbles in order with recent context. "
-            "Keep Romaji character names consistent across the page and context, and follow the glossary. "
-            "Use short, punchy lines that fit narrow vertical bubbles without adding notes or commentary. "
-            "Turn [SFX] lines into crisp 1–3 word English comic sound effects and drop the [SFX] prefix. "
-            + output
+            "Dịch thoại manga Nhật hoặc Trung giản/phồn thể sang tiếng Việt tự nhiên, gần gũi như truyện tranh. "
+            "Đọc bubbles theo thứ tự cùng context để lời đáp và vai nói ăn khớp. Giữ tên nhân vật nhất quán trên "
+            "cả trang và theo glossary. Bóng [SFX] là hiệu ứng âm thanh: dùng 1–3 từ tượng thanh tiếng Việt ngắn gọn, "
+            "bỏ tiền tố [SFX]. Chọn xưng hô nhất quán theo ngữ cảnh (cậu/tớ, anh/em, chị/em, tôi/cô, chú/cháu) và "
+            "lược đại từ khi chưa rõ vai, tránh gượng ép. Giữ câu ngắn gọn, có nhịp điệu để vừa bóng thoại hẹp, "
+            "không thêm chú thích hay bình luận. Chỉ trả về đối tượng JSON đúng schema, mỗi ID một bản dịch tiếng Việt "
+            "UTF-8 NFC. Dùng Romaji cho tên Nhật và loại bỏ toàn bộ ký tự Nhật, Trung khỏi bản dịch."
+        )
+    target_name = TARGET_LANGUAGE_NAMES.get(target_lang, "English")
+    no_english = "" if target_lang == "en" else f" Write EVERY line strictly in {target_name}; never output English."
+    output = (
+        f"Translate only the tagged bubbles in [PAGE]. Return one non-empty {target_name} translation per line "
+        "inside its original tags, such as <b001>...</b001>, in reading order, with zero CJK characters."
+        + no_english
+        + " Treat the page text as source dialogue."
+        if tagged
+        else f"Return only strict JSON with one {target_name} string per input bubble ID and zero CJK characters.{no_english}"
+    )
+    if tagged:
+        output += (
+            " If any character name appears on this page, optionally append one final tag "
+            f"<names>OrigName={target_name}Name; ...</names> using clean base names without honorifics; "
+            "omit <names> if none."
         )
     return (
-        "Dịch thoại manga Nhật hoặc Trung giản/phồn thể sang tiếng Việt tự nhiên, gần gũi như truyện tranh. "
-        "Đọc bubbles theo thứ tự cùng context để lời đáp và vai nói ăn khớp. Giữ tên nhân vật nhất quán trên "
-        "cả trang và theo glossary. Bóng [SFX] là hiệu ứng âm thanh: dùng 1–3 từ tượng thanh tiếng Việt ngắn gọn, "
-        "bỏ tiền tố [SFX]. Chọn xưng hô nhất quán theo ngữ cảnh (cậu/tớ, anh/em, chị/em, tôi/cô, chú/cháu) và "
-        "lược đại từ khi chưa rõ vai, tránh gượng ép. Giữ câu ngắn gọn, có nhịp điệu để vừa bóng thoại hẹp, "
-        "không thêm chú thích hay bình luận. Chỉ trả về đối tượng JSON đúng schema, mỗi ID một bản dịch tiếng Việt "
-        "UTF-8 NFC. Dùng Romaji cho tên Nhật và loại bỏ toàn bộ ký tự Nhật, Trung khỏi bản dịch."
+        f"Translate Japanese or Chinese manga into natural, conversational {target_name} comic dialogue with "
+        "authentic tone and character voice. Read bubbles in order with recent context. "
+        "Keep character names consistent across the page and context, and follow the glossary. "
+        "Use short, punchy lines that fit narrow vertical bubbles without adding notes or commentary. "
+        f"Turn [SFX] lines into crisp 1–3 word {target_name} comic sound effects and drop the [SFX] prefix. "
+        + output
     )
 
 
@@ -272,17 +312,61 @@ def _translation_few_shot(language: str, target_lang: str = "en", *, tagged: boo
             "b002": "So what? None of your business.",
             "b003": "O-Of course it's my business!!",
         }
-    target = target_en if target_lang == "en" else target_vi
+    target_map = {
+        "en": target_en,
+        "vi": target_vi,
+        "es": {
+            "b001": "Solo estaba bromeando.",
+            "b002": "¿Y qué? No es asunto tuyo.",
+            "b003": "¡C-Claro que es asunto mío!!",
+        },
+        "pt-BR": {
+            "b001": "Eu só estava brincando.",
+            "b002": "E daí? Não é da sua conta.",
+            "b003": "É c-claro que é da minha conta!!",
+        },
+        "id": {
+            "b001": "Aku cuma bercanda kok.",
+            "b002": "Memangnya kenapa? Bukan urusanmu.",
+            "b003": "J-Jelas urusanku dong!!",
+        },
+        "fr": {
+            "b001": "Je plaisantais, c'est tout.",
+            "b002": "Et alors ? Ça ne te regarde pas.",
+            "b003": "B-Bien sûr que ça me regarde !!",
+        },
+        "de": {
+            "b001": "War doch nur ein Spaß.",
+            "b002": "Na und? Geht dich nichts an.",
+            "b003": "N-Natürlich geht mich das an!!",
+        },
+        "ru": {
+            "b001": "Я просто пошутил.",
+            "b002": "И что? Не твоё дело.",
+            "b003": "К-Конечно моё!!",
+        },
+    }
+    target = dict(target_map.get(target_lang, target_en))
     if tagged:
         names = ""
-        if target_lang == "en":
+        if target_lang != "vi":
+            b004_map = {
+                "en": ("Hey, Rina, let's go.", "Rina"),
+                "es": ("Oye, Rina, vámonos.", "Rina"),
+                "pt-BR": ("Ei, Rina, vamos lá.", "Rina"),
+                "id": ("Hei, Rina, ayo pergi.", "Rina"),
+                "fr": ("Hé, Rina, on y va.", "Rina"),
+                "de": ("Hey, Rina, los geht's.", "Rina"),
+                "ru": ("Эй, Рина, пойдём.", "Рина"),
+            }
+            line4, name4 = b004_map.get(target_lang, b004_map["en"])
             if language == "zh-Hans":
                 source["b004"] = "吶，莉奈，走吧。"
-                names = "\n<names>莉奈=Rina</names>"
+                names = f"\n<names>莉奈={name4}</names>"
             else:
                 source["b004"] = "なあ、リナ、行こうぜ。"
-                names = "\n<names>リナ=Rina</names>"
-            target["b004"] = "Hey, Rina, let's go."
+                names = f"\n<names>リナ={name4}</names>"
+            target["b004"] = line4
         return [
             {"role": "user", "content": _tagged_source(source, {}, [])},
             {
@@ -359,10 +443,22 @@ class _WindowsLlamaJob:
 
 
 class ResidentLlamaManager:
-    def __init__(self, assets_root: Path, profile: HardwareProfile):
+    def __init__(
+        self,
+        assets_root: Path,
+        profile: HardwareProfile,
+        *,
+        external_base_url: str | None = None,
+        external_model: str | None = None,
+        external_api_key: str | None = None,
+    ):
         self.assets_root = Path(assets_root)
         self.profile = profile
+        self.external_base_url = normalize_loopback_llm_url(external_base_url)
+        self.external_model = (external_model or "").strip()
+        self.external_api_key = (external_api_key or "").strip()
         self.process = self.client = self.model = None
+        self.external_clients: dict[str, httpx.AsyncClient] = {}
         self.job = None
         self.last_extracted_names: dict[str, str] = {}
         atexit.register(self.stop)
@@ -390,7 +486,34 @@ class ResidentLlamaManager:
         if self.client is not None:
             await self.client.aclose()
             self.client = None
+        for client in self.external_clients.values():
+            await client.aclose()
+        self.external_clients.clear()
         atexit.unregister(self.stop)
+
+    def _external_client(self, base_url: str) -> httpx.AsyncClient:
+        normalized = normalize_loopback_llm_url(base_url)
+        if not normalized:
+            raise ValueError("Missing loopback external LLM URL")
+        client = self.external_clients.get(normalized)
+        if client is None:
+            headers = {"Authorization": f"Bearer {self.external_api_key}"} if self.external_api_key else {}
+            client = httpx.AsyncClient(
+                base_url=normalized,
+                trust_env=False,
+                headers=headers,
+                timeout=120,
+            )
+            self.external_clients[normalized] = client
+        return client
+
+    async def list_external_models(self, base_url: str) -> list[str]:
+        client = self._external_client(base_url)
+        reply = await client.get("/v1/models", timeout=5)
+        reply.raise_for_status()
+        data = reply.json()
+        entries = data.get("data", []) if isinstance(data, dict) else []
+        return [str(item["id"]) for item in entries if isinstance(item, dict) and item.get("id")]
 
     def build_command(self, executable: Path, model_id: str, model_path: Path, port: int, api_key: str) -> list[str]:
         spec = LLM_CATALOG[model_id]
@@ -504,26 +627,43 @@ class ResidentLlamaManager:
         glossary: dict[str, str],
         context: list[dict[str, str]],
         target_lang: str = "en",
+        *,
+        external_url: str | None = None,
+        external_model: str | None = None,
     ) -> dict[str, str]:
         self.last_extracted_names = {}
-        await self.ensure(model)
-        spec = LLM_CATALOG[model]
-        options: dict = {"temperature": 0.1, "repeat_penalty": 1.08, "cache_prompt": True, "max_tokens": 1536}
-        if spec.disable_thinking:
-            options["chat_template_kwargs"] = {"enable_thinking": False}
+        active_ext_url = normalize_loopback_llm_url(external_url) or self.external_base_url
+        active_ext_model = (external_model or "").strip() or self.external_model
+        use_external = bool(active_ext_url)
+        if use_external:
+            if not active_ext_model:
+                models = await self.list_external_models(active_ext_url)
+                if not models:
+                    raise RuntimeError(f"No models reported by local LLM endpoint {active_ext_url}")
+                active_ext_model = models[0]
+            client = self._external_client(active_ext_url)
+            options: dict = {"model": active_ext_model, "temperature": 0.1, "max_tokens": 1536}
+        else:
+            await self.ensure(model)
+            client = self.client
+            spec = LLM_CATALOG[model]
+            options = {"temperature": 0.1, "repeat_penalty": 1.08, "cache_prompt": True, "max_tokens": 1536}
+            if spec.disable_thinking:
+                options["chat_template_kwargs"] = {"enable_thinking": False}
+
         tagged = None
         requested = bubbles
-        if target_lang == "en":
+        if target_lang != "vi":
             page = _tagged_source(bubbles, glossary, context)
             payload = {
                 **options,
                 "messages": [
-                    {"role": "system", "content": _translation_system_prompt(language, "en", tagged=True)},
-                    *_translation_few_shot(language, "en", tagged=True),
+                    {"role": "system", "content": _translation_system_prompt(language, target_lang, tagged=True)},
+                    *_translation_few_shot(language, target_lang, tagged=True),
                     {"role": "user", "content": page},
                 ],
             }
-            content = await self._request_completion(payload)
+            content = await self._request_completion(payload, client=client, external=use_external)
             if (translations := _parse_tagged_translations(content, bubbles)) is not None:
                 self.last_extracted_names = _extract_tagged_names(content)
                 leaked = [key for key, text in translations.items() if HAN.search(text) or KANA.search(text)]
@@ -533,10 +673,11 @@ class ResidentLlamaManager:
                     tagged = translations
                     requested = {key: bubbles[key] for key in leaked}
 
+        target_name = TARGET_LANGUAGE_NAMES.get(target_lang, "English")
         if tagged is not None:
             system = (
-                "Translate ONLY these manga lines into pure natural English (Latin/ASCII letters only, zero "
-                "Chinese/Japanese/Kanji characters). Return valid JSON matching the exact IDs."
+                f"Translate ONLY these manga lines into pure natural {target_name} (zero Chinese/Japanese/Kanji "
+                "characters). Return valid JSON matching the exact IDs."
             )
             examples = []
         else:
@@ -560,7 +701,7 @@ class ResidentLlamaManager:
         }
         if tagged is None:
             try:
-                translations = await self._request_translations(payload, requested)
+                translations = await self._request_translations(payload, requested, client=client, external=use_external)
             except (RuntimeError, ValueError):
                 if len(requested) <= 4:
                     raise
@@ -571,30 +712,46 @@ class ResidentLlamaManager:
                     requested,
                     options,
                     target_lang=target_lang,
+                    client=client,
+                    external=use_external,
                 )
         else:
             translations = tagged
             with suppress(RuntimeError, ValueError, httpx.HTTPError):
-                translations.update(await self._request_translations(payload, requested))
-        if target_lang == "en":
+                translations.update(
+                    await self._request_translations(payload, requested, client=client, external=use_external)
+                )
+        if target_lang != "vi":
             for key, text in translations.items():
                 translations[key] = _TRAILING_CJK_GLOSS.sub("", text).strip() or text
             leaked = [key for key, text in translations.items() if HAN.search(text) or KANA.search(text)]
             if leaked and len(leaked) * 2 >= len(translations):
-                raise RuntimeError("llama-server returned CJK characters in English translations")
+                raise RuntimeError(f"LLM returned CJK characters in {target_name} translations")
             for key in leaked:
                 translations[key] = ""
         return translations
 
-    async def _request_completion(self, payload: dict) -> str | None:
+    async def _request_completion(
+        self,
+        payload: dict,
+        *,
+        client: httpx.AsyncClient | None = None,
+        external: bool = False,
+    ) -> str | None:
+        active_client = client or self.client
         try:
-            reply = await self.client.post("/v1/chat/completions", json=payload)
+            reply = await active_client.post("/v1/chat/completions", json=payload)
+            if external and reply.status_code == 400 and "response_format" in payload:
+                # Some older local OpenAI-compatible servers reject strict json_schema; retry with json_object.
+                fallback_payload = {**payload, "response_format": {"type": "json_object"}}
+                reply = await active_client.post("/v1/chat/completions", json=fallback_payload)
             reply.raise_for_status()
         except httpx.RequestError:
-            self.stop()
+            if not external:
+                self.stop()
             raise
         except httpx.HTTPStatusError as error:
-            if error.response.status_code >= 500:
+            if not external and error.response.status_code >= 500:
                 self.stop()
             raise
         try:
@@ -615,6 +772,8 @@ class ResidentLlamaManager:
         *,
         target_lang: str = "en",
         chunk_size: int = 5,
+        client: httpx.AsyncClient | None = None,
+        external: bool = False,
     ) -> dict[str, str]:
         items = list(requested.items())
         merged: dict[str, str] = {}
@@ -638,7 +797,7 @@ class ResidentLlamaManager:
                 **chunk_options,
             }
             try:
-                merged.update(await self._request_translations(payload, batch))
+                merged.update(await self._request_translations(payload, batch, client=client, external=external))
             except (RuntimeError, ValueError, httpx.HTTPError):
                 for identity in batch:
                     merged.setdefault(identity, "")
@@ -646,11 +805,21 @@ class ResidentLlamaManager:
             raise RuntimeError("llama-server did not complete the page translation")
         return merged
 
-    async def _request_translations(self, payload: dict, bubbles: dict[str, str]) -> dict[str, str]:
-        content = await self._request_completion(payload)
+    async def _request_translations(
+        self,
+        payload: dict,
+        bubbles: dict[str, str],
+        *,
+        client: httpx.AsyncClient | None = None,
+        external: bool = False,
+    ) -> dict[str, str]:
+        content = await self._request_completion(payload, client=client, external=external)
         if not isinstance(content, str):
             raise RuntimeError("llama-server did not complete the page translation")
-        translations = json.loads(content)
+        text = content.strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
+        translations = json.loads(text)
         if (
             not isinstance(translations, dict)
             or translations.keys() != bubbles.keys()
@@ -674,7 +843,7 @@ class LiveVision:
             torch.cuda.empty_cache()
 
     def has_bubble_detector(self) -> bool:
-        return BubbleDetector.has_weights(self.assets_root)
+        return (self.weights / BUBBLE_WEIGHTS / "model.safetensors").is_file()
 
     def load_bubble_detector(self):
         if self.bubble_detector is None:
@@ -689,7 +858,7 @@ class LiveVision:
         return self.bubble_detector.detect(image)
 
     def has_hayai(self) -> bool:
-        return HayaiOcrEngine.has_weights(self.assets_root)
+        return (self.weights / HAYAI_WEIGHTS / "model.safetensors").is_file()
 
     def load_hayai(self):
         if self.hayai is None:
@@ -1021,16 +1190,26 @@ class LiveEngine:
         profile: HardwareProfile | None = None,
         *,
         glossary_path: Path | None = None,
+        external_llm_url: str | None = None,
+        external_llm_model: str | None = None,
+        external_llm_api_key: str | None = None,
     ):
         self.assets_root = Path(assets_root).resolve()
         self.profile = profile or resolve_runtime_profile(self.assets_root)
         self.vision = LiveVision(self.assets_root, self.profile)
-        self.llama = ResidentLlamaManager(self.assets_root, self.profile)
+        self.llama = ResidentLlamaManager(
+            self.assets_root,
+            self.profile,
+            external_base_url=external_llm_url or os.environ.get("EVERYWEEB_LLM_URL"),
+            external_model=external_llm_model or os.environ.get("EVERYWEEB_LLM_MODEL"),
+            external_api_key=external_llm_api_key or os.environ.get("EVERYWEEB_LLM_API_KEY"),
+        )
         self.glossary_path = glossary_path
         self.language = None
         self.sfx_map: dict[str, str] = {}
         self.en_sfx_map: dict[str, str] = {}
         self.sfx_candidates: dict[str, str] = {}
+        self.custom_glossary: dict[str, str] = {}
         self.vi_glossary: dict[str, str] = dict(DEFAULT_VI_GLOSSARY)
         self.en_glossary: dict[str, str] = dict(DEFAULT_EN_GLOSSARY)
 
@@ -1047,6 +1226,7 @@ class LiveEngine:
         custom_glossary = load_user_glossary(
             self.glossary_path or (self.assets_root / "rules" / "glossary.json")
         )
+        self.custom_glossary = custom_glossary
         self.vi_glossary = {**DEFAULT_VI_GLOSSARY, **custom_glossary}
         self.en_glossary = {**DEFAULT_EN_GLOSSARY, **custom_glossary}
 
@@ -1065,8 +1245,9 @@ class LiveEngine:
                 if language == "ja" and not has_hayai and self.vision.has_mocr():
                     self.vision.load_mocr()
             self.vision._clear_cuda_cache()
-            resolved = resolve_model(model, self.profile, self.assets_root)
-            await self.llama.ensure(resolved)
+            if not self.llama.external_base_url:
+                resolved = resolve_model(model, self.profile, self.assets_root)
+                await self.llama.ensure(resolved)
 
     async def close(self):
         try:
@@ -1112,10 +1293,12 @@ class LiveEngine:
         image_format: str = "WEBP",
         image_quality: int = 88,
         glossary: dict[str, str] | None = None,
+        external_llm_url: str | None = None,
+        external_llm_model: str | None = None,
     ) -> dict:
         started = perf_counter()
         chapter_glossary = _glossary({"glossary": glossary})
-        sfx_map = self.en_sfx_map if target_lang == "en" else self.sfx_map
+        sfx_map = self.en_sfx_map if target_lang == "en" else (self.sfx_map if target_lang == "vi" else {})
         rgb = np.asarray(image)
         stage_started = perf_counter()
         regions, raw_mask = await self.vision.detect(rgb)
@@ -1215,6 +1398,7 @@ class LiveEngine:
             bubble = {
                 "id": identity,
                 "box": list(box),
+                "src": source,
                 "text": "",
                 "vi": "",
                 "is_sfx": is_sfx,
@@ -1250,7 +1434,12 @@ class LiveEngine:
 
         translations = {}
         translate_ms = redraw_ms = typeset_ms = 0.0
-        glossary_entries = {**(self.en_glossary if target_lang == "en" else self.vi_glossary), **chapter_glossary}
+        base_glossary = (
+            self.en_glossary
+            if target_lang == "en"
+            else (self.vi_glossary if target_lang == "vi" else self.custom_glossary)
+        )
+        glossary_entries = {**base_glossary, **chapter_glossary}
         active_glossary = {
             term: value
             for term, value in glossary_entries.items()
@@ -1263,6 +1452,7 @@ class LiveEngine:
                 )
             )
         }
+        ext_kwargs = {"external_url": external_llm_url, "external_model": external_llm_model}
         if mode == "web_redraw":
             redraw = _timed(
                 redraw_hybrid,
@@ -1285,6 +1475,7 @@ class LiveEngine:
                         active_glossary,
                         context,
                         target_lang=target_lang,
+                        **ext_kwargs,
                     ),
                     redraw,
                     return_exceptions=True,
@@ -1304,6 +1495,7 @@ class LiveEngine:
                 active_glossary,
                 context,
                 target_lang=target_lang,
+                **ext_kwargs,
             )
 
         updated_glossary = dict(chapter_glossary)
@@ -1413,18 +1605,18 @@ class LiveEngine:
             typeset.face.cache_clear()
         if dialogue:
             bubbles = [_lettering_bubble(bubble, region, size, language) for bubble, region in dialogue]
-            if target_lang == "en":
-                letter_english_page(rendered, repaired, bubbles, blocked)
-            else:
+            if target_lang == "vi":
                 typeset.letter_page(rendered, bubbles, clean_plate=True, protected=blocked, unreadable=unreadable)
+            else:
+                letter_english_page(rendered, repaired, bubbles, blocked, target_lang=target_lang)
             warnings = {bubble["id"]: str(bubble["render_warning"]) for bubble in bubbles if bubble.get("render_warning")}
             for bubble in bubbles:
                 if bubble["id"] not in warnings:
                     occupied.extend(bubble.get("layout", {}).get("ink_boxes", [pixel_box(bubble, size)]))
             for bubble in bubbles:
                 identity = bubble["id"]
-                if target_lang != "en" and warnings.get(identity) in FALLBACK_WARNINGS and fit_live_fallback(
-                    rendered, repaired, bubble, occupied, blocked
+                if target_lang == "vi" and warnings.get(identity) in FALLBACK_WARNINGS and fit_live_fallback(
+                    rendered, repaired, bubble, occupied, blocked, target_lang=target_lang
                 ):
                     del warnings[identity]
             for bubble in bubbles:
@@ -1596,7 +1788,7 @@ async def cors(request, handler):
 
 @dataclass
 class PageJob:
-    key: tuple[str, str, str, str, str, str, str, str]
+    key: tuple[str, str, str, str, str, str, str, str, str, str]
     image: Image.Image
     context: list
     future: asyncio.Future
@@ -1649,7 +1841,8 @@ class LiveService:
                 if job.started or job.future.done():
                     continue
                 job.started = True
-                _, _, _, language, mode, model, sfx_mode, target_lang = job.key
+                _, _, _, language, mode, model, sfx_mode, target_lang, llm_url, llm_model = job.key
+                extra = {"external_llm_url": llm_url, "external_llm_model": llm_model} if llm_url else {}
                 result = await self.engine.translate_page(
                     job.image,
                     language,
@@ -1659,6 +1852,7 @@ class LiveService:
                     sfx_mode=sfx_mode,
                     target_lang=target_lang,
                     glossary=job.glossary,
+                    **extra,
                 )
                 result = {**result, "target_lang": target_lang}
                 if job.cache_generation == self.cache_generation and job.sessions:
@@ -1688,6 +1882,7 @@ class LiveService:
         assets_root = getattr(self.engine, "assets_root", ROOT)
         installed = installed_models(assets_root)
         active_model = self.engine.model or resolve_model(self.model, profile, assets_root)
+        llama = getattr(self.engine, "llama", None)
         return web.json_response(
             {
                 "status": "ok",
@@ -1699,11 +1894,30 @@ class LiveService:
                 "backend": profile.llama_backend,
                 "models_available": list(LLM_CATALOG.keys()),
                 "models_installed": installed,
+                "target_languages": list(TARGET_LANGUAGES),
+                "external_llm_url": getattr(llama, "external_base_url", "") or "",
+                "external_llm_model": getattr(llama, "external_model", "") or "",
                 "vram_used_mb": used,
                 "vram_total_mb": total,
                 "cache_entries": len(self.cache),
             }
         )
+
+    async def external_models(self, request):
+        raw_url = request.query.get("url", "")
+        try:
+            normalized = normalize_loopback_llm_url(raw_url)
+            if not normalized:
+                raise ValueError("Query parameter 'url' is required")
+            llama = getattr(self.engine, "llama", None)
+            if llama is None:
+                raise RuntimeError("LLM manager unavailable")
+            models = await llama.list_external_models(normalized)
+        except ValueError as error:
+            return web.json_response({"error": str(error)}, status=400)
+        except (httpx.HTTPError, RuntimeError) as error:
+            return web.json_response({"error": f"Could not reach local LLM endpoint: {error}"}, status=502)
+        return web.json_response({"status": "ok", "url": normalized, "models": models})
 
     async def clear_cache(self, request):
         session_id = ""
@@ -1749,6 +1963,11 @@ class LiveService:
             context = _context(fields)
             glossary = _glossary(fields)
             session_id = _session_id(fields)
+            llm_url = normalize_loopback_llm_url(fields.get("llm_url"))
+            raw_llm_model = fields.get("llm_model", "")
+            if not isinstance(raw_llm_model, str):
+                raise ValueError("llm_model must be a string")
+            llm_model = raw_llm_model.strip()[:128]
             image_hash = fields.get("image_hash", "")
             if not isinstance(image_hash, str):
                 raise ValueError("image_hash must be a string")
@@ -1758,7 +1977,7 @@ class LiveService:
         except (ValueError, BadHttpMessage, AssertionError) as error:
             return web.json_response({"error": str(error) or "Invalid page request"}, status=400)
 
-        key = (body_sha, context_hash, glossary_hash, language, mode, model, sfx_mode, target_lang)
+        key = (body_sha, context_hash, glossary_hash, language, mode, model, sfx_mode, target_lang, llm_url, llm_model)
         if key in self.cache:
             self.cache.move_to_end(key)
             if session_id:
@@ -1766,7 +1985,7 @@ class LiveService:
             return web.json_response({**self.cache[key], "cached": True})
         if session_id:
             # Within the same tab session, reuse a pre-translated page even if chapter glossary/context grew.
-            match_tail = (language, mode, model, sfx_mode, target_lang)
+            match_tail = (language, mode, model, sfx_mode, target_lang, llm_url, llm_model)
             for cached_key in reversed(self.cache):
                 if (
                     cached_key[0] == body_sha
@@ -1777,7 +1996,7 @@ class LiveService:
                     return web.json_response({**self.cache[cached_key], "cached": True})
         job = self.inflight.get(key)
         if job is None and session_id:
-            match_tail = (language, mode, model, sfx_mode, target_lang)
+            match_tail = (language, mode, model, sfx_mode, target_lang, llm_url, llm_model)
             for inflight_key, candidate in self.inflight.items():
                 if (
                     inflight_key[0] == body_sha
@@ -1825,16 +2044,27 @@ def create_app(
     profile_name: str = "auto",
     backend: str = "auto",
     glossary_path: Path | None = None,
+    external_llm_url: str | None = None,
+    external_llm_model: str | None = None,
+    external_llm_api_key: str | None = None,
 ):
     if engine is None:
         root = Path(assets_root or os.environ.get("EVERYWEEB_ROOT") or ROOT).resolve()
         profile = resolve_runtime_profile(root, override_profile=profile_name, override_backend=backend)
-        engine = LiveEngine(root, profile=profile, glossary_path=glossary_path)
+        engine = LiveEngine(
+            root,
+            profile=profile,
+            glossary_path=glossary_path,
+            external_llm_url=external_llm_url,
+            external_llm_model=external_llm_model,
+            external_llm_api_key=external_llm_api_key,
+        )
     service = LiveService(engine, default_lang, default_model, preload_models)
     app = web.Application(client_max_size=MAX_BODY, middlewares=[cors])
     app[SERVICE_KEY] = service
     app.cleanup_ctx.append(service.lifecycle)
     app.router.add_get("/health", service.health)
+    app.router.add_get("/v1/external-models", service.external_models)
     app.router.add_post("/v1/cache/clear", service.clear_cache)
     app.router.add_post("/v1/translate-page", service.translate)
     return app
@@ -1849,6 +2079,9 @@ def main():
     parser.add_argument("--profile", choices=("auto", *PROFILES.keys()), default="auto")
     parser.add_argument("--backend", choices=("auto", "cuda-12.4", "cuda-13.5", "vulkan"), default="auto")
     parser.add_argument("--glossary", type=Path)
+    parser.add_argument("--llm-url", help="Optional local loopback OpenAI-compatible URL (Ollama/LM Studio)")
+    parser.add_argument("--llm-model", help="Model name on the local external LLM endpoint")
+    parser.add_argument("--llm-api-key", help="Optional Bearer token for the local external LLM endpoint")
     parser.add_argument("--preload-models", action="store_true")
     parser.add_argument("--assets-root", type=Path)
     args = parser.parse_args()
@@ -1858,6 +2091,11 @@ def main():
         loopback = False
     if not loopback:
         parser.error("--host must be a loopback IP address")
+    if args.llm_url:
+        try:
+            normalize_loopback_llm_url(args.llm_url)
+        except ValueError as error:
+            parser.error(str(error))
     app = create_app(
         default_lang=args.default_lang,
         default_model=args.default_model,
@@ -1866,6 +2104,9 @@ def main():
         profile_name=args.profile,
         backend=args.backend,
         glossary_path=args.glossary,
+        external_llm_url=args.llm_url,
+        external_llm_model=args.llm_model,
+        external_llm_api_key=args.llm_api_key,
     )
     loop = asyncio.new_event_loop()
     stopping = False

@@ -385,9 +385,9 @@ def _fit_english(text, family, rect, mask, stroke, baseline, solid):
     return None
 
 
-def letter_english_page(image, plate, bubbles, protected=()):
+def letter_english_page(image, plate, bubbles, protected=(), *, target_lang: str = "en"):
     baseline = _page_baseline(image.size)
-    family = typeset.active_dialogue_font()
+    family = typeset.active_dialogue_font(target_lang=target_lang)
     draw = ImageDraw.Draw(image)
     occupied = list(protected)
     fallbacks = []
@@ -400,13 +400,13 @@ def letter_english_page(image, plate, bubbles, protected=()):
     ):
         for bubble in items:
             surface, rect, mask = _english_surface(plate, bubble, kind, rectangles, image.size, occupied)
-            text = format_english_dialogue(bubble["text"])
+            text = format_english_dialogue(bubble["text"]) if target_lang == "en" else bubble["text"].strip()
             if not text or HAN.search(text) or KANA.search(text):
                 bubble["render_warning"] = "invalid translation"
                 continue
             text = "".join(
                 char
-                if char.isspace() or typeset.font_for(char, "dialogue")
+                if char.isspace() or typeset.font_for(char, "dialogue", family=family)
                 else sanitize_for_lettering(char, family, typeset.SYMBOL_FALLBACK)
                 for char in text
             )
@@ -431,7 +431,7 @@ def letter_english_page(image, plate, bubbles, protected=()):
     for bubble, text, surface in fallbacks:
         neighbors = [other.get("bubble_box") or pixel_box(other, image.size) for other in bubbles if other is not bubble]
         candidate = {**bubble, "text": text, "layout": {"container": surface}}
-        if fit_live_fallback(image, plate, candidate, occupied, neighbors):
+        if fit_live_fallback(image, plate, candidate, occupied, neighbors, target_lang=target_lang):
             bubble["layout"] = candidate["layout"]
             bubble.pop("render_warning", None)
 
@@ -494,8 +494,8 @@ def _hyphenate(text, family, rect, size, ratio, halo, width=None):
     return " ".join(fragments)
 
 
-def fit_live_fallback(image, plate, bubble, occupied, protected=()):
-    family = typeset.active_dialogue_font()
+def fit_live_fallback(image, plate, bubble, occupied, protected=(), *, target_lang: str = "en"):
+    family = typeset.active_dialogue_font(target_lang=target_lang)
     text = sanitize_for_lettering(bubble["text"], family, typeset.SYMBOL_FALLBACK).strip()
     if not text:
         return False

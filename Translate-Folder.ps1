@@ -8,10 +8,12 @@ param(
     [ValidateSet('auto', 'ja', 'zh-Hans')]
     [string]$Lang = 'auto',
 
-    [ValidateSet('en', 'vi')]
+    [ValidateSet('en', 'vi', 'es', 'pt-BR', 'id', 'fr', 'de', 'ru')]
     [string]$TargetLang = 'en',
 
     [string]$Model = 'auto',
+    [string]$LlmUrl,
+    [string]$LlmModel,
 
     [ValidateSet('replace', 'note', 'keep')]
     [string]$SfxMode = 'replace',
@@ -39,6 +41,8 @@ $cliArgs = @(
     '--format', $Format
 )
 if ($OutputDir) { $cliArgs += @('--output', $OutputDir) }
+if ($LlmUrl) { $cliArgs += @('--llm-url', $LlmUrl) }
+if ($LlmModel) { $cliArgs += @('--llm-model', $LlmModel) }
 if ($Glossary) { $cliArgs += @('--glossary', (Resolve-Path -LiteralPath $Glossary).ProviderPath) }
 if ($Resume) { $cliArgs += '--resume' }
 

@@ -1,0 +1,36 @@
+name: Bug Report
+description: Report a crash, install problem, OCR/redraw defect, or extension issue.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the issue and what you expected instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Installer (setup.ps1 / Install.bat)
+        - Live Server (OCR / Redraw / LLM)
+        - Browser Extension (Chrome / Edge / Brave)
+        - Ollama / LM Studio integration
+        - Folder CLI (Translate-Folder.ps1)
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, VRAM, and OS
+      placeholder: "e.g., GTX 1660 Super 6 GB, Windows 11, driver 566.x"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error message or server logs
+      description: Paste any relevant console output (please remove private paths if any).
+      render: text

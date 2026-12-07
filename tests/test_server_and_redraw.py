@@ -158,11 +158,86 @@ class ServerAndLlamaTests(unittest.IsolatedAsyncioTestCase):
     def test_prompts_are_strictly_sfw_and_neutral(self):
         forbidden = ("uncensored", "adult", "profanity", "abliterat", "18+", "succubus")
         for lang in ("ja", "zh-Hans"):
-            for target in ("en", "vi"):
+            for target in server.TARGET_LANGUAGES:
                 for tagged in (False, True):
                     prompt = server._translation_system_prompt(lang, target, tagged=tagged).lower()
                     for word in forbidden:
                         self.assertNotIn(word, prompt)
+                    if target not in ("en", "vi"):
+                        self.assertIn("never output english", prompt)
+
+    def test_multilanguage_names_and_cyrillic_font_selection(self):
+        tagged_ru = "<b001>Эй, Рина!</b001>\n<names>リナちゃん=Рина</names>"
+        self.assertEqual(server._parse_tagged_translations(tagged_ru, {"b001": "a"}), {"b001": "Эй, Рина!"})
+        self.assertEqual(server._extract_tagged_names(tagged_ru), {"リナ": "Рина"})
+        self.assertEqual(server.typeset.active_dialogue_font(Path("nonexistent"), target_lang="ru"), "Nunito.ttf")
+        self.assertEqual(server.typeset.active_dialogue_font(Path("nonexistent"), target_lang="es"), "PatrickHand-Regular.ttf")
+
+    async def test_loopback_external_llm_validation_and_translation(self):
+        self.assertEqual(server.normalize_loopback_llm_url("http://127.0.0.1:11434/v1"), "http://127.0.0.1:11434")
+        self.assertEqual(server.normalize_loopback_llm_url("http://localhost:1234/v1/chat/completions"), "http://localhost:1234")
+        self.assertEqual(server.normalize_loopback_llm_url("http://[::1]:11434"), "http://[::1]:11434")
+        for bad in ("https://127.0.0.1:11434", "http://example.com/v1", "http://192.168.1.5:11434"):
+            with self.assertRaises(ValueError):
+                server.normalize_loopback_llm_url(bad)
+
+        mgr = server.ResidentLlamaManager(Path("root"), PROFILES["rtx_8gb"])
+        self.addAsyncCleanup(mgr.close)
+        req = httpx.Request("POST", "http://127.0.0.1:11434/v1/chat/completions")
+        ext_client = Mock(
+            aclose=AsyncMock(),
+            post=AsyncMock(
+                return_value=httpx.Response(
+                    200,
+                    request=req,
+                    json={"choices": [{"message": {"content": "<b001>¡Hola!</b001>\n<names>リナ=Rina</names>"}}]},
+                )
+            ),
+        )
+        mgr.external_clients["http://127.0.0.1:11434"] = ext_client
+        with patch.object(mgr, "ensure", new_callable=AsyncMock) as ensure_mock:
+            out = await mgr.translate(
+                "qwen3_4b",
+                "ja",
+                {"b001": "こんにちは！"},
+                {},
+                [],
+                target_lang="es",
+                external_url="http://127.0.0.1:11434/v1",
+                external_model="qwen3:4b",
+            )
+        ensure_mock.assert_not_awaited()
+        self.assertEqual(out, {"b001": "¡Hola!"})
+        sent = ext_client.post.call_args.kwargs["json"]
+        self.assertEqual(sent["model"], "qwen3:4b")
+        self.assertNotIn("cache_prompt", sent)
+        self.assertNotIn("repeat_penalty", sent)
+
+    async def test_external_models_endpoint_enforces_loopback(self):
+        fake_llama = SimpleNamespace(
+            external_base_url="",
+            external_model="",
+            list_external_models=AsyncMock(return_value=["qwen3:4b", "qwen2.5:7b"]),
+        )
+        fake_engine = SimpleNamespace(
+            profile=PROFILES["rtx_8gb"],
+            assets_root=Path("nonexistent_root"),
+            language="ja",
+            model="qwen3_4b",
+            llama=fake_llama,
+            start=AsyncMock(),
+            close=AsyncMock(),
+            vram=Mock(return_value=(1024, 8192)),
+            translate_page=AsyncMock(),
+        )
+        app = server.create_app(engine=fake_engine, default_model="auto", preload_models=False)
+        async with TestClient(TestServer(app)) as client:
+            ok = await client.get("/v1/external-models?url=http://127.0.0.1:11434/v1")
+            self.assertEqual(ok.status, 200)
+            self.assertEqual((await ok.json())["models"], ["qwen3:4b", "qwen2.5:7b"])
+
+            bad = await client.get("/v1/external-models?url=https://api.openai.com/v1")
+            self.assertEqual(bad.status, 400)
 
     async def test_tagged_english_parsing_and_isolated_cjk_retry(self):
         mgr = server.ResidentLlamaManager(Path("root"), PROFILES["rtx_8gb"])

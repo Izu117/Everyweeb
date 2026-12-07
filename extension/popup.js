@@ -8,6 +8,9 @@ const DEFAULTS = {
   model: "auto",
   sfxMode: "replace",
   targetLang: "en",
+  llmUrl: "",
+  llmModel: "",
+  studyMode: false,
 };
 const HEALTH_INTERVAL_MS = 5000;
 const STATS_INTERVAL_MS = 1000;
@@ -16,6 +19,7 @@ const $ = (id) => document.getElementById(id);
 let tab = null;
 let host = "";
 let lastServerUrl = DEFAULT_SERVER_URL;
+let lastLlmUrl = "";
 let pretranslateActive = false;
 const baseOptionLabels = new Map();
 
@@ -143,6 +147,52 @@ function normalizeServerUrl(value) {
   }
 }
 
+function normalizeLlmUrl(value) {
+  const text = value.trim();
+  if (!text) return "";
+  try {
+    const url = new URL(text);
+    if (url.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) return null;
+    return url.origin + url.pathname.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+async function detectExternalModels(urlValue) {
+  const normalized = normalizeLlmUrl(urlValue);
+  if (!normalized) {
+    setNotice(t("noticeLlmInvalid"), true);
+    return;
+  }
+  const btn = $("detect-llm-models");
+  btn.disabled = true;
+  const response = await sendToBackground({ type: "LIST_EXTERNAL_MODELS", url: normalized });
+  btn.disabled = false;
+  if (!response?.ok) {
+    setNotice(response?.error || t("noticeLlmInvalid"), true);
+    return;
+  }
+  const models = Array.isArray(response.data?.models) ? response.data.models : [];
+  const list = $("llm-model-list");
+  list.replaceChildren(
+    ...models.map((id) => {
+      const option = document.createElement("option");
+      option.value = id;
+      return option;
+    })
+  );
+  if (models.length) {
+    if (!$("llm-model").value.trim()) {
+      $("llm-model").value = models[0];
+      await chrome.storage.local.set({ llmModel: models[0] });
+    }
+    setNotice(t("noticeLlmModelsFound", [models.length]));
+  } else {
+    setNotice(t("noticeLlmModelsEmpty"), true);
+  }
+}
+
 async function init() {
   localizeDocument();
   const settings = await chrome.storage.local.get(DEFAULTS);
@@ -150,6 +200,10 @@ async function init() {
   $("target-lang").value = settings.targetLang || DEFAULTS.targetLang;
   $("model").value = settings.model || DEFAULTS.model;
   $("sfx-mode").value = settings.sfxMode || "replace";
+  $("study-toggle").checked = Boolean(settings.studyMode);
+  $("llm-url").value = settings.llmUrl || "";
+  $("llm-model").value = settings.llmModel || "";
+  lastLlmUrl = settings.llmUrl || "";
   $("server-url").value = settings.serverUrl;
   lastServerUrl = settings.serverUrl;
 
@@ -183,6 +237,54 @@ async function init() {
   ]) {
     $(id).addEventListener("change", (event) => chrome.storage.local.set({ [key]: event.target.value }));
   }
+
+  $("study-toggle").addEventListener("change", async (event) => {
+    const enabled = event.target.checked;
+    await chrome.storage.local.set({ studyMode: enabled });
+    setNotice(enabled ? t("noticeStudyOn") : t("noticeStudyOff"));
+  });
+
+  const saveLlmPreset = async (urlValue, defaultModel = "") => {
+    $("llm-url").value = urlValue;
+    lastLlmUrl = urlValue;
+    const update = { llmUrl: urlValue };
+    if (!urlValue) {
+      $("llm-model").value = "";
+      update.llmModel = "";
+    } else if (defaultModel && !$("llm-model").value.trim()) {
+      $("llm-model").value = defaultModel;
+      update.llmModel = defaultModel;
+    }
+    await chrome.storage.local.set(update);
+    setNotice(t("noticeLlmSaved"));
+    if (urlValue) detectExternalModels(urlValue);
+  };
+
+  $("llm-preset-ollama").addEventListener("click", () => saveLlmPreset("http://127.0.0.1:11434/v1", "qwen3:4b"));
+  $("llm-preset-lmstudio").addEventListener("click", () => saveLlmPreset("http://127.0.0.1:1234/v1"));
+  $("llm-preset-builtin").addEventListener("click", () => saveLlmPreset(""));
+
+  $("llm-url").addEventListener("change", async (event) => {
+    const normalized = normalizeLlmUrl(event.target.value);
+    if (normalized === null) {
+      event.target.value = lastLlmUrl;
+      setNotice(t("noticeLlmInvalid"), true);
+      return;
+    }
+    event.target.value = normalized;
+    lastLlmUrl = normalized;
+    await chrome.storage.local.set({ llmUrl: normalized });
+    setNotice(t("noticeLlmSaved"));
+  });
+
+  $("llm-model").addEventListener("change", async (event) => {
+    const modelName = event.target.value.trim();
+    event.target.value = modelName;
+    await chrome.storage.local.set({ llmModel: modelName });
+    setNotice(t("noticeLlmSaved"));
+  });
+
+  $("detect-llm-models").addEventListener("click", () => detectExternalModels($("llm-url").value));
 
   $("server-url").addEventListener("change", async (event) => {
     const serverUrl = normalizeServerUrl(event.target.value);

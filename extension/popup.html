@@ -40,6 +40,12 @@
       <select id="target-lang">
         <option value="en" data-i18n="targetEn">English (Recommended)</option>
         <option value="vi" data-i18n="targetVi">Vietnamese (Tiếng Việt)</option>
+        <option value="es" data-i18n="targetEs">Spanish (Español)</option>
+        <option value="pt-BR" data-i18n="targetPtBr">Portuguese (Português BR)</option>
+        <option value="id" data-i18n="targetId">Indonesian (Bahasa Indonesia)</option>
+        <option value="fr" data-i18n="targetFr">French (Français)</option>
+        <option value="de" data-i18n="targetDe">German (Deutsch)</option>
+        <option value="ru" data-i18n="targetRu">Russian (Русский)</option>
       </select>
 
       <label for="model" data-i18n="labelModel">Model</label>
@@ -61,6 +67,15 @@
       </select>
     </div>
 
+    <label class="card switch-card compact-card">
+      <span class="switch-copy">
+        <strong data-i18n="studyModeTitle">Study Mode (Hover X-Ray)</strong>
+        <span class="muted" data-i18n="studyModeHint">Hover bubbles (or hold Shift) to inspect &amp; copy raw JP/ZH</span>
+      </span>
+      <input id="study-toggle" type="checkbox" role="switch">
+      <span class="switch" aria-hidden="true"></span>
+    </label>
+
     <div class="actions">
       <button id="translate-now" type="button" class="primary" disabled data-i18n="btnTranslateNow">Translate visible pages</button>
       <button id="pretranslate-chapter" type="button" disabled data-i18n="btnPretranslateChapter">Pre-translate chapter (Background)</button>
@@ -72,6 +87,24 @@
   </main>
 
   <footer>
+    <details>
+      <summary data-i18n="summaryExternalLlm">Local LLM (Ollama / LM Studio)</summary>
+      <div class="footer-stack">
+        <div class="preset-row">
+          <button id="llm-preset-ollama" type="button" class="mini" data-i18n="llmPresetOllama">Ollama</button>
+          <button id="llm-preset-lmstudio" type="button" class="mini" data-i18n="llmPresetLmStudio">LM Studio</button>
+          <button id="llm-preset-builtin" type="button" class="mini" data-i18n="llmPresetBuiltin">Built-in</button>
+        </div>
+        <label class="mini-label" for="llm-url" data-i18n="labelLlmUrl">Loopback endpoint (leave blank for built-in)</label>
+        <input id="llm-url" type="url" spellcheck="false" placeholder="http://127.0.0.1:11434/v1">
+        <label class="mini-label" for="llm-model" data-i18n="labelLlmModel">Model name</label>
+        <div class="inline-row">
+          <input id="llm-model" type="text" list="llm-model-list" spellcheck="false" placeholder="qwen3:4b">
+          <button id="detect-llm-models" type="button" class="mini" data-i18n="btnDetectModels">Detect</button>
+        </div>
+        <datalist id="llm-model-list"></datalist>
+      </div>
+    </details>
     <details>
       <summary data-i18n="summaryServerUrl">Server address</summary>
       <input id="server-url" type="url" spellcheck="false" aria-label="Server address" placeholder="http://127.0.0.1:8765">

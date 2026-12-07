@@ -14,23 +14,54 @@
 
 [English](README.md) · [Tiếng Việt](README.vi.md) · [Download Release](https://github.com/Izu117/Everyweeb/releases/latest) · [Extension Guide](extension/README.md) · [Licenses](THIRD_PARTY_LICENSES.md)
 
-![Everyweeb Before and After Demo](docs/demo-before-after.png)
+![Everyweeb Real Before and After Demo](docs/demo-before-after.png)
+
+![Everyweeb Multi-Language Showcase](docs/demo-multilang.png)
+
+---
+
+## Why Everyweeb? (Comparison)
+
+| Feature | **Everyweeb** | Offline Desktop Translators (`MIT` / `BallonsTranslator`) | Cloud Browser Extensions (Paid) |
+| :--- | :---: | :---: | :---: |
+| **100% Local & Free Forever** (0 cloud uploads, 0 API keys) | **Yes** | Yes | No (paid credits / uploads) |
+| **Live Browser Extension** (5-page prefetch + background chapter pre-translate) | **Yes** | No (file / desktop workflow) | Yes |
+| **`<canvas>` & Lazy-Load Reader Support** | **Yes** | No | Partial |
+| **Hover X-Ray / Study Mode** (selectable raw JP/ZH + Yomitan friendly) | **Yes** | Desktop editor only | Rare / Paid |
+| **Auto Chapter Glossary** (per-series name consistency) | **Yes** | Manual | Paid tier |
+| **BYO Local LLM** (Built-in `llama-server` **or** Ollama / LM Studio) | **Yes** | Partial | No |
+| **Zero-LaMa White-Bubble Wipe** (~17 ms/page redraw) | **Yes** | Full LaMa pass | Server-side |
+| **GTX 4–6 GB (`sm_61`) to RTX 50xx (`sm_120`) Auto-Profiles** | **Yes** | Manual setup | Cloud GPU |
+
+---
+
+## Measured Local Benchmark (RTX 5070 Ti 16 GB · `qwen3.5_9b`)
+
+Real end-to-end timings measured locally on 1200×1660 full-color Japanese comic pages (*Pepper&Carrot* Ep.06, CC BY 4.0) with all vision models + Qwen3.5-9B resident (`~10.5 GB` steady-state VRAM):
+
+| Stage | Measured Time | Engine |
+| :--- | :--- | :--- |
+| Bubble & Text Detection | `368–401 ms` | RT-DETR-v2 + Comic Text Detector |
+| Japanese / Chinese OCR | **`69–131 ms`** | Hayai OCR v2.7 Supernova / `ocr_ar_48px` |
+| Solid-White Bubble Redraw | **`17–18 ms`** | 0-LaMa interior wipe (LaMa only for art/screentone) |
+| Local LLM Translation | `0.95–1.28 s` | `llama-server` (`Qwen3.5-9B Q4_K_M`, 0 cloud calls) |
+| **Total per Page (PNG)** | **`2.0–3.1 s`** | **0 render warnings** (instant `<50 ms` on prefetched cache hits) |
 
 ---
 
 ## Highlights
 
 - **100% Local & Private**: Every OCR, inpainting, and LLM step runs strictly on `127.0.0.1` (loopback-only). Zero image uploads, zero telemetry, zero API keys.
+- **8 Target Languages Out of the Box**: Translate Japanese (`JA`) and Chinese (`ZH`) manga into **English (`en`)**, **Vietnamese (`vi`)**, **Spanish (`es`)**, **Brazilian Portuguese (`pt-BR`)**, **Indonesian (`id`)**, **French (`fr`)**, **German (`de`)**, or **Russian (`ru`)** with script-matched SIL OFL lettering.
+- **Built-in `llama-server` OR Connect Your Ollama / LM Studio**: Already running Ollama (`http://127.0.0.1:11434/v1`) or LM Studio (`http://127.0.0.1:1234/v1`)? Point Everyweeb to it right from the extension popup (or `--llm-url`) — strictly loopback-only, zero duplicate 5 GB model downloads.
+- **Hover X-Ray / Study Mode**: Turn on **Study Mode** (or hold **`Shift`** anytime) and hover any translated bubble to inspect the selectable raw Japanese/Chinese text (works directly with Yomitan / 10ten) with 1-click Copy.
 - **GTX & RTX Auto-Profiles**: Automatically detects your NVIDIA GPU architecture (`sm_61` Pascal through `sm_120` Blackwell), VRAM (`4–24+ GB`), and driver version — picking the right PyTorch CUDA wheel (`cu124` / `cu128`), vision precision (`FP32` / `FP16` / `BF16`), `llama.cpp` backend (`CUDA` or `Vulkan` fallback), FlashAttention flags, and default model.
-- **Dual-OCR Pipeline**:
-  - **RT-DETR-v2** (`ogkalu/comic-text-and-bubble-detector`) + **Comic Text Detector** for accurate bubble containment and reading order.
+- **Dual-OCR & Clean Redraw**:
+  - **RT-DETR-v2** + **Comic Text Detector** for accurate bubble containment and reading order, plus missed-column OCR recovery inside wide white bubbles.
   - **Hayai OCR v2.7 Supernova** for fast Japanese dialogue & SFX, paired with **`ocr_ar_48px`** for Traditional/Simplified Chinese bubbles.
-- **Clean Redraw & Comic Lettering**:
-  - Instant solid-white bubble interior wipe (0 LaMa calls on standard speech bubbles, preserving black outlines) plus missed-column OCR recovery inside wide white bubbles.
-  - Native-DPI `lama_large_512px` patch inpainting with Gaussian feathering and colored-glow aura cleanup for floating dialogue on full-color pages, while keeping bold cover titles and brush SFX intact.
-  - Contour-aware diamond English lettering (`15–36 px`, up to `46 px` in large bubbles) with translucent/skinny-bubble fallback, 8 px page-edge safety margins, and Vietnamese lettering using SIL OFL fonts.
-- **Localized Browser Extension (MV3)**: English by default, automatically switches to your browser locale (`_locales/en` and `_locales/vi`). Supports long-strip lazy-load readers, single-page JS gallery readers, `<canvas>` readers, 5-page prefetching, **Background Chapter Pre-translate**, **Auto Chapter Glossary**, automatic per-tab RAM cache purge on close, and `Alt+V` original/translation toggle.
-- **Compact Folder CLI**: Translate an entire local chapter folder with rolling 10-line context, automatic chapter name glossary propagation, and optional custom glossary.
+  - Instant solid-white bubble interior wipe + native-DPI `lama_large_512px` patch inpainting with colored-glow cleanup for floating dialogue on full-color pages.
+- **Localized Browser Extension (MV3)**: English by default, auto-switches to Vietnamese (`_locales/en` and `_locales/vi`). Supports long-strip lazy-load readers, single-page JS gallery readers, `<canvas>` readers, 5-page prefetching, **Background Chapter Pre-translate**, **Auto Chapter Glossary**, per-tab RAM cache auto-purge on close, and `Alt+V` original/translation toggle.
+- **Compact Folder CLI**: Translate an entire local chapter folder with rolling 10-line context, automatic chapter name glossary propagation, optional custom glossary, and `--llm-url` support.
 
 ---
 
@@ -57,7 +88,7 @@
 - [uv](https://docs.astral.sh/uv/) (recommended, auto-installs portable Python 3.11) **or** Python 3.11+ on `PATH`
 
 ### 1. Download & Install
-1. Download **`Everyweeb-v1.1.0-Windows.zip`** from the [Latest Release](https://github.com/Izu117/Everyweeb/releases/latest) *(or clone this repo)* and extract it to a folder (e.g., `C:\Everyweeb`).
+1. Download **`Everyweeb-v1.2.0-Windows.zip`** from the [Latest Release](https://github.com/Izu117/Everyweeb/releases/latest) *(or clone this repo)* and extract it to a folder (e.g., `C:\Everyweeb`).
 2. Double-click **`Install.bat`**, or run in PowerShell:
 
 ```powershell
@@ -89,8 +120,11 @@ All downloaded Hugging Face models and `llama.cpp` archives are **SHA-256 verifi
 # Auto-detect Japanese/Chinese -> English PNG output
 .\Translate-Folder.ps1 "C:\path\to\chapter" -TargetLang en
 
-# Translate to Vietnamese with a custom glossary and resume support
-.\Translate-Folder.ps1 "C:\path\to\chapter" -TargetLang vi -Glossary .\rules\glossary.example.json -Resume
+# Translate to Spanish, Vietnamese, Russian, etc. (en, vi, es, pt-BR, id, fr, de, ru)
+.\Translate-Folder.ps1 "C:\path\to\chapter" -TargetLang es -Glossary .\rules\glossary.example.json -Resume
+
+# Or reuse an existing local Ollama / LM Studio server (loopback-only)
+.\.venv\Scripts\python.exe -m app.cli "C:\path\to\chapter" --target-lang en --llm-url http://127.0.0.1:11434/v1 --llm-model qwen3:4b
 ```
 
 Translated pages and `summary.json` are written to `output/<chapter>_<lang>/`.

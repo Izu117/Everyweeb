@@ -1,0 +1,35 @@
+name: Reader / Site Compatibility Request
+description: Request support for a manga web reader layout (lazy-load, canvas, or SPA).
+labels: ["enhancement", "reader-compat"]
+body:
+  - type: input
+    id: reader_type
+    attributes:
+      label: Reader type
+      description: What kind of web reader is it?
+      placeholder: "e.g., long-strip lazy-load, single-page SPA, or <canvas> viewer"
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser & Everyweeb version
+      placeholder: "e.g., Chrome 131, Everyweeb v1.2.0"
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Current behavior
+      description: What happens when you enable Auto-translate or click Pre-translate chapter?
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: Local server is running and shows a green dot in the popup.
+          required: true
+        - label: I reloaded the tab (F5) after installing or updating the extension.
+          required: true
