@@ -1,7 +1,13 @@
-# Everyweeb (Hướng dẫn Tiếng Việt)
+<p align="center">
+  <img src="docs/logo.png" alt="Logo Everyweeb" width="96" height="96">
+</p>
 
-[![CI](https://github.com/Izu117/Everyweeb/actions/workflows/ci.yml/badge.svg)](https://github.com/Izu117/Everyweeb/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Izu117/Everyweeb?color=f59e5b)](https://github.com/Izu117/Everyweeb/releases/latest)
+<h1 align="center">Everyweeb (Hướng dẫn Tiếng Việt)</h1>
+
+<p align="center">
+  <a href="https://github.com/Izu117/Everyweeb/actions/workflows/ci.yml"><img src="https://github.com/Izu117/Everyweeb/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Izu117/Everyweeb/releases/latest"><img src="https://img.shields.io/github/v/release/Izu117/Everyweeb?color=38bdf8" alt="Release"></a>
+</p>
 
 **Công cụ dịch truyện tranh trực tiếp 100% cục bộ cho GPU NVIDIA GTX & RTX** — dịch manga Nhật và Trung ngay trên trình duyệt Chrome/Edge/Brave hoặc dịch nhanh cả thư mục truyện tại máy, không gửi ảnh lên máy chủ ngoài.
 

@@ -1,8 +1,14 @@
-# Everyweeb
+<p align="center">
+  <img src="docs/logo.png" alt="Everyweeb logo" width="96" height="96">
+</p>
 
-[![CI](https://github.com/Izu117/Everyweeb/actions/workflows/ci.yml/badge.svg)](https://github.com/Izu117/Everyweeb/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Izu117/Everyweeb?color=f59e5b)](https://github.com/Izu117/Everyweeb/releases/latest)
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+<h1 align="center">Everyweeb</h1>
+
+<p align="center">
+  <a href="https://github.com/Izu117/Everyweeb/actions/workflows/ci.yml"><img src="https://github.com/Izu117/Everyweeb/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Izu117/Everyweeb/releases/latest"><img src="https://img.shields.io/github/v/release/Izu117/Everyweeb?color=38bdf8" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPL v3"></a>
+</p>
 
 **100% Local Live Manga Translator for NVIDIA GTX & RTX GPUs** — read Japanese and Chinese manga directly in Chrome, Edge, or Brave, or batch-translate chapter folders offline with zero cloud APIs.
 
