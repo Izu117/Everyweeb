@@ -16,6 +16,7 @@ const $ = (id) => document.getElementById(id);
 let tab = null;
 let host = "";
 let lastServerUrl = DEFAULT_SERVER_URL;
+let pretranslateActive = false;
 const baseOptionLabels = new Map();
 
 function t(key, subs = [], fallback = "") {
@@ -105,6 +106,15 @@ async function refreshStats() {
   const available = Boolean(response?.ok);
   $("translate-now").disabled = !available;
   $("toggle-original").disabled = !available;
+  $("pretranslate-chapter").disabled = !available;
+  pretranslateActive = available && Boolean(response.stats.pretranslateActive);
+  const preDone = response?.stats?.pretranslateDone ?? 0;
+  const preTotal = response?.stats?.pretranslateTotal ?? 0;
+  $("pretranslate-chapter").textContent = pretranslateActive
+    ? preTotal > 0
+      ? t("btnStopPretranslateProgress", [preDone, preTotal])
+      : t("btnStopPretranslateRemaining", [response.stats.pretranslateRemaining ?? 0])
+    : t("btnPretranslateChapter");
   if (!host) {
     $("page-stats").textContent = t("statsUnsupported");
     return;
@@ -113,8 +123,10 @@ async function refreshStats() {
     $("page-stats").textContent = t("statsReload");
     return;
   }
-  const { detected, translated, pending, errors } = response.stats;
-  const parts = [t("statsDetected", [detected]), t("statsTranslated", [translated])];
+  const { detected, chapterTotal, chapterTranslated, translated, pending, errors } = response.stats;
+  const totalPages = Math.max(detected || 0, chapterTotal || 0);
+  const donePages = totalPages > detected ? Math.max(translated || 0, chapterTranslated || 0) : translated || 0;
+  const parts = [t("statsDetected", [totalPages]), t("statsTranslated", [donePages])];
   if (pending) parts.push(t("statsPending", [pending]));
   if (errors) parts.push(t("statsErrors", [errors]));
   $("page-stats").textContent = parts.join(" · ");
@@ -192,6 +204,21 @@ async function init() {
     else if (!response.requested) setNotice(t("noticeNoPagesVisible"), true);
     else if (!$("auto-toggle").checked) setNotice(t("noticeTranslatingAutoOff", [response.requested]));
     else setNotice(t("noticeTranslating", [response.requested]));
+    refreshStats();
+  });
+
+  $("pretranslate-chapter").addEventListener("click", async () => {
+    const stopping = pretranslateActive;
+    const response = await sendToPage({ type: stopping ? "STOP_PRETRANSLATE" : "PRETRANSLATE_CHAPTER" });
+    if (!response?.ok) setNotice(t("noticeNoPageContact"), true);
+    else if (stopping) setNotice(t("noticePretranslateStopped"));
+    else if (!response.started && response.reason === "dynamic_viewer") {
+      setNotice(t("noticePretranslateDynamicViewer"));
+    } else if (!response.started) {
+      setNotice(t("noticePretranslateNone"), true);
+    } else {
+      setNotice(t("noticePretranslateStarted", [response.remaining, response.total]));
+    }
     refreshStats();
   });
 

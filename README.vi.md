@@ -19,7 +19,7 @@
   - **RT-DETR-v2** + **CTD** gộp cột thoại trong bóng chính xác.
   - **Hayai OCR v2.7** cho thoại Nhật/SFX kết hợp **`ocr_ar_48px`** cho thoại Trung phồn/giản thể.
   - Xóa nhanh lòng bóng trắng (không gọi LaMa, giữ sắc nét viền đen) và chỉ vá LaMa cục bộ cho nền họa tiết/screentone.
-- **Tiện ích trình duyệt đa ngôn ngữ tự động**: Mặc định tiếng Anh và **tự động chuyển sang tiếng Việt** nếu trình duyệt của bạn đặt ngôn ngữ tiếng Việt. Hỗ trợ bật riêng theo từng trang web, tải trước 2 trang kế tiếp và phím tắt **`Alt+V`** để đối chiếu bản gốc/bản dịch.
+- **Tiện ích trình duyệt đa ngôn ngữ tự động**: Mặc định tiếng Anh và **tự động chuyển sang tiếng Việt** nếu trình duyệt của bạn đặt ngôn ngữ tiếng Việt. Hỗ trợ bật riêng theo từng trang web, tải trước 5 trang kế tiếp, **Dịch trước cả bộ (Nền)** (hỗ trợ ảnh lazy-load & trình đọc JS gallery), **Auto Chapter Glossary**, tự động xóa RAM cache khi đóng tab, hỗ trợ trình đọc **`<canvas>`** và phím tắt **`Alt+V`** để đối chiếu bản gốc/bản dịch.
 - **CLI dịch thư mục gọn**: Dùng chung nhân Live để dịch nguyên chương truyện trên ổ cứng.
 
 ---
@@ -27,7 +27,7 @@
 ## Cài đặt nhanh 1-Click (Windows)
 
 1. Yêu cầu: Windows 10/11 64-bit, GPU NVIDIA (nên dùng driver mới; driver cũ tự chuyển Vulkan), và [uv](https://docs.astral.sh/uv/) (khuyên dùng) hoặc Python 3.11+.
-2. Tải **`Everyweeb-v1.0.1-Windows.zip`** tại mục [Releases (Bản phát hành mới nhất)](https://github.com/Izu117/Everyweeb/releases/latest), giải nén ra một thư mục bất kỳ (ví dụ `C:\Everyweeb`), rồi nhấp đúp **`Install.bat`** hoặc chạy PowerShell:
+2. Tải **`Everyweeb-v1.1.0-Windows.zip`** tại mục [Releases (Bản phát hành mới nhất)](https://github.com/Izu117/Everyweeb/releases/latest), giải nén ra một thư mục bất kỳ (ví dụ `C:\Everyweeb`), rồi nhấp đúp **`Install.bat`** hoặc chạy PowerShell:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1

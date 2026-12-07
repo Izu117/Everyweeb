@@ -1,5 +1,6 @@
 """Offline unit tests for Everyweeb server, redraw, SFW prompts, and overlay helpers."""
 
+import asyncio
 import base64
 import io
 from pathlib import Path
@@ -13,6 +14,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from app import overlay, server
+from app.lettering import typeset_en
 from app.profiles import PROFILES
 from app.vision import detector, fast_redraw
 
@@ -72,18 +74,80 @@ class RedrawTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(inpaint.await_count, 1)
         self.assertEqual(repaired[115, 115, 0], 40)
 
+    def test_find_missed_white_bubble_strips_recovers_side_column(self):
+        image = Image.new("RGB", (220, 160), (90, 95, 100))
+        draw = ImageDraw.Draw(image)
+        draw.ellipse((20, 15, 200, 145), fill=(255, 255, 255), outline="black", width=3)
+        # Main detected column in the middle + missed column on the right
+        draw.rectangle((90, 45, 112, 115), fill="black")
+        draw.rectangle((140, 48, 162, 112), fill="black")
+        rgb = np.array(image)
+        raw = np.zeros(rgb.shape[:2], dtype=np.uint8)
+        raw[45:116, 90:113] = 255
+        region = _rectangular_region((86, 42, 116, 118), bubble_box=(20, 15, 200, 145))
+        strips = fast_redraw.find_missed_white_bubble_strips(rgb, region, raw)
+        self.assertTrue(any(side == "right" for side, _ in strips), f"Expected right missed strip, got {strips}")
+
+    def test_expand_colored_glow_mask_captures_outer_aura(self):
+        rgb = np.full((120, 120, 3), 245, dtype=np.uint8)
+        # Bright pink outer glow halo around a white/dark text box
+        rgb[32:88, 32:88] = (255, 90, 180)
+        rgb[44:76, 44:76] = (20, 20, 20)
+        box = (40, 40, 80, 80)
+        mask = np.zeros((40, 40), dtype=np.uint8)
+        mask[4:36, 4:36] = 255
+        new_box, expanded = fast_redraw._expand_colored_glow_mask(rgb, box, mask)
+        self.assertLess(new_box[0], box[0])
+        self.assertGreater(new_box[2], box[2])
+        # A pixel inside the pink glow outside the original mask should now be covered
+        gx, gy = 34 - new_box[0], 60 - new_box[1]
+        self.assertGreater(expanded[gy, gx], 0)
+
+    def test_typeset_en_translucent_ellipse_fallback_and_skinny_widening_and_edge_clamp(self):
+        # Translucent noisy bubble -> falls back to safe ellipse mask inside bubble_box
+        rng = np.random.default_rng(7)
+        plate = rng.integers(0, 255, size=(400, 300, 3), dtype=np.uint8)
+        bubble = {
+            "id": "b001",
+            "box": [0.01, 0.25, 0.25, 0.75],
+            "bubble_box": (2, 100, 90, 300),
+            "text": "Hello!",
+        }
+        kind, bounds, mask = typeset_en._english_surface(plate, bubble, "artwork", [], (300, 400), [])
+        self.assertEqual(kind, "colored_bubble")
+        self.assertGreaterEqual(bounds[0], 8)  # 8px edge clamp
+        self.assertTrue(mask.any())
+
+        # Skinny vertical floating dialogue near artwork -> widened horizontally and clamped >= 8px
+        plain_plate = np.full((600, 500, 3), 255, dtype=np.uint8)
+        skinny = {
+            "id": "b002",
+            "box": [0.004, 0.2, 0.044, 0.6],
+            "text": "Wait a second!",
+        }
+        kind2, bounds2, _ = typeset_en._english_surface(plain_plate, skinny, "artwork", [], (500, 600), [])
+        self.assertEqual(kind2, "artwork")
+        self.assertGreaterEqual(bounds2[0], 8)
+        self.assertGreater(bounds2[2] - bounds2[0], 20)
+
 
 class ServerAndLlamaTests(unittest.IsolatedAsyncioTestCase):
     def test_llama_command_adapts_to_gtx_pascal_vs_rtx_high(self):
         pascal_mgr = server.ResidentLlamaManager(Path("root"), PROFILES["gtx_pascal"])
         pascal_cmd = pascal_mgr.build_command(Path("llama-server.exe"), "qwen3_4b", Path("model.gguf"), 9001, "k")
         self.assertEqual(pascal_cmd[pascal_cmd.index("--flash-attn") + 1], "off")
+        self.assertEqual(pascal_cmd[pascal_cmd.index("--ctx-size") + 1], "3072")
         self.assertNotIn("--cache-type-k", pascal_cmd)
         self.assertEqual(pascal_cmd[-4:], ["--reasoning", "off", "--reasoning-budget", "0"])
+
+        low_mgr = server.ResidentLlamaManager(Path("root"), PROFILES["low_4gb"])
+        low_cmd = low_mgr.build_command(Path("llama-server.exe"), "qwen3_1.7b", Path("model.gguf"), 9004, "k")
+        self.assertEqual(low_cmd[low_cmd.index("--ctx-size") + 1], "2048")
 
         rtx_mgr = server.ResidentLlamaManager(Path("root"), PROFILES["rtx_high"])
         rtx_cmd = rtx_mgr.build_command(Path("llama-server.exe"), "qwen3.5_9b", Path("model.gguf"), 9002, "k")
         self.assertEqual(rtx_cmd[rtx_cmd.index("--flash-attn") + 1], "on")
+        self.assertEqual(rtx_cmd[rtx_cmd.index("--ctx-size") + 1], "4096")
         self.assertEqual(rtx_cmd[rtx_cmd.index("--cache-type-k") + 1], "q8_0")
         self.assertEqual(rtx_cmd[rtx_cmd.index("--cache-type-v") + 1], "q8_0")
         self.assertEqual(rtx_cmd[-4:], ["--reasoning", "off", "--reasoning-budget", "0"])
@@ -127,6 +191,151 @@ class ServerAndLlamaTests(unittest.IsolatedAsyncioTestCase):
                 target_lang="en",
             )
         self.assertEqual(out, {"b001": "Let's go!", "b002": "Wait a second!", "b003": "Okay!"})
+        self.assertEqual(mgr.client.post.call_args_list[0].kwargs["json"]["repeat_penalty"], 1.08)
+
+    async def test_tagged_names_extraction_and_dense_page_chunking_fallback(self):
+        # 1. Tagged names extraction strips honorifics and drops generic words
+        tagged = "<b001>Hey, Rina!</b001>\n<b002>Let's go, Ken!</b002>\n<names>リナちゃん=Rina; 健さん=Ken; はい=Yes</names>"
+        parsed = server._parse_tagged_translations(tagged, {"b001": "a", "b002": "b"})
+        self.assertEqual(parsed, {"b001": "Hey, Rina!", "b002": "Let's go, Ken!"})
+        self.assertEqual(server._extract_tagged_names(tagged), {"リナ": "Rina", "健": "Ken"})
+
+        # 2. Dense page (>4 bubbles) falls back to 5-bubble chunks when full-page calls fail
+        mgr = server.ResidentLlamaManager(Path("root"), PROFILES["rtx_8gb"])
+        self.addAsyncCleanup(mgr.close)
+        req = httpx.Request("POST", "http://127.0.0.1/v1/chat/completions")
+        bubbles = {f"b{i:03d}": f"テスト{i}" for i in range(1, 8)}
+        chunk1 = {f"b{i:03d}": f"Line {i}" for i in range(1, 6)}
+        chunk2 = {f"b{i:03d}": f"Line {i}" for i in range(6, 8)}
+        responses = [
+            httpx.Response(200, request=req, json={"choices": [{"finish_reason": "length", "message": {"content": "<b001>cut"}}]}),
+            httpx.Response(200, request=req, json={"choices": [{"finish_reason": "length", "message": {"content": "{"}}]}),
+            httpx.Response(200, request=req, json={"choices": [{"message": {"content": server.compact(chunk1)}}]}),
+            httpx.Response(200, request=req, json={"choices": [{"message": {"content": server.compact(chunk2)}}]}),
+        ]
+        mgr.client = Mock(aclose=AsyncMock(), post=AsyncMock(side_effect=responses))
+        with patch.object(mgr, "ensure", new_callable=AsyncMock):
+            out = await mgr.translate("qwen3_4b", "ja", bubbles, {}, [], target_lang="en")
+        self.assertEqual(out, {**chunk1, **chunk2})
+
+    def test_sfx_display_style_and_colorful_cover_title_heuristics(self):
+        rgb = np.full((1000, 800, 3), (240, 80, 120), dtype=np.uint8)
+        raw = np.zeros((1000, 800), dtype=np.uint8)
+        raw[100:180, 100:260] = 255
+        region = _rectangular_region((100, 100, 260, 180))
+
+        # SFX guards
+        self.assertEqual(server._sfx_display_style(rgb, raw, region, (0, 0, 300, 200), "ドゴォン", "replace", 800, 1000), "note")
+        self.assertEqual(server._sfx_display_style(rgb, raw, region, (100, 100, 140, 140), "っ", "replace", 800, 1000), "keep")
+        self.assertEqual(server._sfx_display_style(rgb, raw, region, (100, 100, 160, 140), "ドキ", "replace", 800, 1000, known_sfx=True), "replace")
+
+        # Colorful cover title protected vs floating dialogue allowed
+        self.assertTrue(
+            server._is_colorful_cover_title(rgb, raw, region, (100, 100, 260, 180), 35.0, page_colorfulness=80.0, source_text="冒険の始まり")
+        )
+        self.assertFalse(
+            server._is_colorful_cover_title(rgb, raw, region, (100, 100, 260, 180), 35.0, page_colorfulness=80.0, source_text="「待ってよ！」")
+        )
+        self.assertFalse(
+            server._is_colorful_cover_title(rgb, raw, region, (100, 100, 260, 180), 35.0, page_colorfulness=80.0, source_text="もうやめてよ")
+        )
+
+    async def test_session_cache_reuse_across_glossary_growth_and_targeted_clear(self):
+        release_first = asyncio.Event()
+        started_first = asyncio.Event()
+
+        async def slow_translate(*args, **kwargs):
+            started_first.set()
+            await release_first.wait()
+            return {
+                "status": "ok",
+                "mode": "web_redraw",
+                "width": 120,
+                "height": 120,
+                "language": "ja",
+                "target_lang": "en",
+                "model": "qwen3_4b",
+                "bubbles": [],
+                "context_out": [{"src": "テスト", "text": "Test", "vi": "Test"}],
+                "glossary_out": {"リナ": "Rina"},
+                "image_base64": base64.b64encode(_png_bytes()).decode("ascii"),
+                "image_mime": "image/webp",
+                "render_warning": False,
+                "render_warning_count": 0,
+                "timings": {"total_ms": 50.0},
+            }
+
+        fake_engine = SimpleNamespace(
+            profile=PROFILES["rtx_8gb"],
+            assets_root=Path("nonexistent_root"),
+            language="ja",
+            model="qwen3_4b",
+            start=AsyncMock(),
+            close=AsyncMock(),
+            vram=Mock(return_value=(2048, 8192)),
+            translate_page=AsyncMock(side_effect=slow_translate),
+        )
+        app = server.create_app(engine=fake_engine, default_model="auto", preload_models=False)
+        img_a = base64.b64encode(_png_bytes((255, 255, 255))).decode("ascii")
+        img_b = base64.b64encode(_png_bytes((200, 210, 220))).decode("ascii")
+
+        async with TestClient(TestServer(app)) as client:
+            # Two concurrent requests for the same image in the same tab with different glossaries share 1 inflight job
+            req1 = asyncio.create_task(
+                client.post(
+                    "/v1/translate-page",
+                    json={"image_base64": img_a, "session_id": "tab-1", "priority": "prefetch", "glossary": {}},
+                )
+            )
+            await started_first.wait()
+            req2 = asyncio.create_task(
+                client.post(
+                    "/v1/translate-page",
+                    json={"image_base64": img_a, "session_id": "tab-1", "priority": "high", "glossary": {"リナ": "Rina"}},
+                )
+            )
+            await asyncio.sleep(0.05)
+            release_first.set()
+            r1, r2 = await asyncio.gather(req1, req2)
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(r2.status, 200)
+            self.assertEqual(fake_engine.translate_page.await_count, 1)
+
+            # Subsequent request in tab-1 with even larger glossary/context hits cache immediately!
+            hit = await client.post(
+                "/v1/translate-page",
+                json={
+                    "image_base64": img_a,
+                    "session_id": "tab-1",
+                    "glossary": {"リナ": "Rina", "健": "Ken"},
+                    "context": [{"src": "x", "text": "y"}],
+                },
+            )
+            self.assertEqual(hit.status, 200)
+            self.assertTrue((await hit.json())["cached"])
+            self.assertEqual(fake_engine.translate_page.await_count, 1)
+
+            # Another tab caches img_b
+            tab2 = await client.post(
+                "/v1/translate-page",
+                json={"image_base64": img_b, "session_id": "tab-2"},
+            )
+            self.assertEqual(tab2.status, 200)
+            self.assertEqual(fake_engine.translate_page.await_count, 2)
+
+            # Targeted clear for tab-1 removes only tab-1's entry, keeping tab-2 cached
+            clear_res = await client.post("/v1/cache/clear", json={"session_id": "tab-1"})
+            self.assertEqual(clear_res.status, 200)
+            clear_body = await clear_res.json()
+            self.assertEqual(clear_body["cleared"], 1)
+            self.assertEqual(clear_body["session_id"], "tab-1")
+
+            tab2_again = await client.post(
+                "/v1/translate-page",
+                json={"image_base64": img_b, "session_id": "tab-2"},
+            )
+            self.assertTrue((await tab2_again.json())["cached"])
+            self.assertEqual(fake_engine.translate_page.await_count, 2)
 
     async def test_http_health_and_translate_caching(self):
         fake_engine = SimpleNamespace(

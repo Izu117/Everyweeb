@@ -10,7 +10,7 @@ from collections import OrderedDict
 from contextlib import suppress
 import ctypes
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from html import escape
 from itertools import count
@@ -28,6 +28,7 @@ from struct import error as StructError
 import subprocess
 import sys
 from time import perf_counter
+from types import SimpleNamespace
 import unicodedata
 
 from aiohttp import web
@@ -71,6 +72,7 @@ from app.vision.detector import (
     group_regions_by_bubbles,
     load_ctd,
     load_upstream_namespace,
+    rect_quad,
     resolve_device,
     verified_torch_checkpoint,
 )
@@ -79,6 +81,7 @@ from app.vision.fast_redraw import (
     _region_mask,
     _ring_pixels,
     clamped_box,
+    find_missed_white_bubble_strips,
     redraw_hybrid,
 )
 
@@ -109,11 +112,16 @@ DEFAULT_VI_GLOSSARY = {
 }
 
 MAX_BODY = 64 * 1024 * 1024
-CACHE_SIZE = 64
+CACHE_SIZE = 128
+GLOSSARY_LIMIT = 48
 SERVICE_KEY = web.AppKey("everyweeb_live_service")
 HIRAGANA = re.compile(r"[\u3041-\u309f]")
 _BUBBLE_TAG = re.compile(r"<b(\d+)>(.*?)</b\1>", re.DOTALL)
-_ANY_BUBBLE_TAG = re.compile(r"</?b\d+>")
+_OUTPUT_TAG = re.compile(r"</?(?:b\d+|names)>", re.IGNORECASE)
+_NAMES_TAG = re.compile(r"<names>((?:(?!</?names>).)*)</names>\s*\Z", re.DOTALL | re.IGNORECASE)
+_NAME_HONORIFIC = re.compile(r"(?<=.)(?:ちゃん|くん|さん|様|先輩|先生|醬|君|桑)$")
+_LATIN_NAME = re.compile(r"[A-Za-zÀ-ỹĀ-ž'’ -]+")
+_GENERIC_NAMES = frozenset("i you he she hey oh ah hmm ugh yes no wait stop".split())
 _TRAILING_CJK_GLOSS = re.compile(
     r"(?:\s*[(\[（【][^()[\]（）【】]*[\u3040-\u30ff\u3400-\u9fff][^()[\]（）【】]*[)\]）】])+\s*$"
 )
@@ -158,6 +166,12 @@ def _translation_system_prompt(language: str, target_lang: str = "en", *, tagged
             if tagged
             else "Return only strict JSON with one English string per input bubble ID and zero CJK characters."
         )
+        if tagged:
+            output += (
+                " If any character name appears on this page, optionally append one final tag "
+                "<names>OrigName=EnglishName; ...</names> using clean base names without honorifics; "
+                "omit <names> if none."
+            )
         return (
             "Translate Japanese or Chinese manga into natural, conversational English comic dialogue with "
             "contractions, tone, and character voice. Read bubbles in order with recent context. "
@@ -187,6 +201,8 @@ def _tagged_source(bubbles: dict[str, str], glossary: dict[str, str], context: l
 def _parse_tagged_translations(content: str | None, bubbles: dict[str, str]) -> dict[str, str] | None:
     if not isinstance(content, str):
         return None
+    if names := _NAMES_TAG.search(content):
+        content = content[:names.start()]
     parsed, end = {}, 0
     for match in _BUBBLE_TAG.finditer(content):
         identity, translation = f"b{match[1]}", match[2].strip()
@@ -194,12 +210,33 @@ def _parse_tagged_translations(content: str | None, bubbles: dict[str, str]) -> 
             content[end:match.start()].strip()
             or identity in parsed
             or not translation
-            or _ANY_BUBBLE_TAG.search(translation)
+            or _OUTPUT_TAG.search(translation)
         ):
             return None
         parsed[identity] = translation
         end = match.end()
     return parsed if parsed.keys() == bubbles.keys() and not content[end:].strip() else None
+
+
+def _extract_tagged_names(content: str | None) -> dict[str, str]:
+    match = _NAMES_TAG.search(content) if isinstance(content, str) else None
+    if match is None:
+        return {}
+    names: dict[str, str] = {}
+    for pair in re.split(r"[;\n]", match[1]):
+        original, _, english = pair.partition("=")
+        original = _NAME_HONORIFIC.sub("", original.strip()).strip()
+        english = english.strip()
+        if (
+            1 <= len(original) <= 12
+            and (HAN.search(original) or KANA.search(original))
+            and 2 <= len(english) <= 32
+            and not (HAN.search(english) or KANA.search(english))
+            and _LATIN_NAME.fullmatch(english)
+            and english.casefold() not in _GENERIC_NAMES
+        ):
+            names.setdefault(original, english)
+    return names
 
 
 def _translation_few_shot(language: str, target_lang: str = "en", *, tagged: bool = False) -> list[dict[str, str]]:
@@ -237,11 +274,20 @@ def _translation_few_shot(language: str, target_lang: str = "en", *, tagged: boo
         }
     target = target_en if target_lang == "en" else target_vi
     if tagged:
+        names = ""
+        if target_lang == "en":
+            if language == "zh-Hans":
+                source["b004"] = "吶，莉奈，走吧。"
+                names = "\n<names>莉奈=Rina</names>"
+            else:
+                source["b004"] = "なあ、リナ、行こうぜ。"
+                names = "\n<names>リナ=Rina</names>"
+            target["b004"] = "Hey, Rina, let's go."
         return [
             {"role": "user", "content": _tagged_source(source, {}, [])},
             {
                 "role": "assistant",
-                "content": "\n".join(f"<{identity}>{text}</{identity}>" for identity, text in target.items()),
+                "content": "\n".join(f"<{identity}>{text}</{identity}>" for identity, text in target.items()) + names,
             },
         ]
     return [
@@ -318,6 +364,7 @@ class ResidentLlamaManager:
         self.profile = profile
         self.process = self.client = self.model = None
         self.job = None
+        self.last_extracted_names: dict[str, str] = {}
         atexit.register(self.stop)
 
     def stop(self):
@@ -458,9 +505,10 @@ class ResidentLlamaManager:
         context: list[dict[str, str]],
         target_lang: str = "en",
     ) -> dict[str, str]:
+        self.last_extracted_names = {}
         await self.ensure(model)
         spec = LLM_CATALOG[model]
-        options: dict = {"temperature": 0.1, "cache_prompt": True, "max_tokens": 1536}
+        options: dict = {"temperature": 0.1, "repeat_penalty": 1.08, "cache_prompt": True, "max_tokens": 1536}
         if spec.disable_thinking:
             options["chat_template_kwargs"] = {"enable_thinking": False}
         tagged = None
@@ -477,6 +525,7 @@ class ResidentLlamaManager:
             }
             content = await self._request_completion(payload)
             if (translations := _parse_tagged_translations(content, bubbles)) is not None:
+                self.last_extracted_names = _extract_tagged_names(content)
                 leaked = [key for key, text in translations.items() if HAN.search(text) or KANA.search(text)]
                 if not leaked:
                     return translations
@@ -510,7 +559,19 @@ class ResidentLlamaManager:
             **options,
         }
         if tagged is None:
-            translations = await self._request_translations(payload, requested)
+            try:
+                translations = await self._request_translations(payload, requested)
+            except (RuntimeError, ValueError):
+                if len(requested) <= 4:
+                    raise
+                translations = await self._translate_chunks(
+                    system,
+                    examples,
+                    glossary,
+                    requested,
+                    options,
+                    target_lang=target_lang,
+                )
         else:
             translations = tagged
             with suppress(RuntimeError, ValueError, httpx.HTTPError):
@@ -543,6 +604,47 @@ class ResidentLlamaManager:
             return choice["message"].get("content")
         except (AttributeError, IndexError, KeyError, TypeError, ValueError):
             return None
+
+    async def _translate_chunks(
+        self,
+        system: str,
+        examples: list[dict[str, str]],
+        glossary: dict[str, str],
+        requested: dict[str, str],
+        options: dict,
+        *,
+        target_lang: str = "en",
+        chunk_size: int = 5,
+    ) -> dict[str, str]:
+        items = list(requested.items())
+        merged: dict[str, str] = {}
+        chunk_options = {**options, "max_tokens": min(1024, int(options.get("max_tokens", 1536)))}
+        for start in range(0, len(items), chunk_size):
+            batch = dict(items[start : start + chunk_size])
+            payload = {
+                "messages": [
+                    {"role": "system", "content": system},
+                    *examples,
+                    {"role": "user", "content": compact({"glossary": glossary, "context": [], "bubbles": batch})},
+                ],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "translations",
+                        "strict": True,
+                        "schema": objects({identity: {"type": "string"} for identity in batch}),
+                    },
+                },
+                **chunk_options,
+            }
+            try:
+                merged.update(await self._request_translations(payload, batch))
+            except (RuntimeError, ValueError, httpx.HTTPError):
+                for identity in batch:
+                    merged.setdefault(identity, "")
+        if not any(value.strip() for value in merged.values()):
+            raise RuntimeError("llama-server did not complete the page translation")
+        return merged
 
     async def _request_translations(self, payload: dict, bubbles: dict[str, str]) -> dict[str, str]:
         content = await self._request_completion(payload)
@@ -753,23 +855,116 @@ def _detect_auto_language(reads, probes):
     return None
 
 
+async def _read_missed_white_bubble_strips(vision, image, rgb, regions, raw_mask, reads, language):
+    use_48px = language == "zh-Hans" and getattr(vision, "has_ocr48px", lambda: False)()
+    if not use_48px and not getattr(vision, "has_hayai", lambda: False)():
+        return
+
+    def without_punctuation(text: str) -> str:
+        return "".join(char for char in text if not char.isspace() and not unicodedata.category(char).startswith("P"))
+
+    for index, source in reads.items():
+        region = regions[index]
+        if not source.strip() or getattr(region, "bubble_box", None) is None:
+            continue
+        strips = await asyncio.to_thread(find_missed_white_bubble_strips, rgb, region, raw_mask)
+        right, left = [], []
+        seen = without_punctuation(source)
+        for side, box in strips:
+            if use_48px:
+                strip_region = SimpleNamespace(xyxy=box, lines=[rect_quad(box)])
+                strip_reads = await vision.read_48px_batch(rgb, [strip_region], [(0, box)])
+            else:
+                crop = image.crop(box)
+                strip_reads = await asyncio.to_thread(vision.read_hayai_batch, crop, [(0, (0, 0, *crop.size))])
+            text = " ".join(strip_reads.get(0, "").split())
+            core = without_punctuation(text)
+            if (HAN.search(text) or KANA.search(text)) and core not in seen:
+                (right if side == "right" else left).append(text)
+                seen += f" {core}"
+        if right or left:
+            reads[index] = " ".join([*right, source, *left])
+
+
+def _sfx_display_style(
+    rgb,
+    raw_mask,
+    region,
+    box,
+    normalized_sfx: str,
+    requested_mode: str,
+    width: int,
+    height: int,
+    known_sfx: bool = False,
+) -> str:
+    if requested_mode != "replace":
+        return requested_mode
+    x0, y0, x1, y1 = box
+    w, h = x1 - x0, y1 - y0
+    area_ratio = w * h / max(1, width * height)
+    span_ratio = max(w, h) / max(1, width, height)
+    if area_ratio > 0.04 or span_ratio > 0.22:
+        return "note"
+    if getattr(region, "bubble_box", None) is None:
+        core = re.findall(r"[\u3041-\u309f\u30a1-\u30ff\u3400-\u9fff]", normalized_sfx)
+        if len(core) <= 1:
+            return "keep"
+        if len(core) == 2 and not known_sfx:
+            if w > 1.2 * h:
+                strips = [(max(0, x0 - 24), y0, x0, y1), (x1, y0, min(width, x1 + 24), y1)]
+            else:
+                strips = [(x0, max(0, y0 - 24), x1, y0), (x0, y1, x1, min(height, y1 + 24))]
+            pixels = []
+            for left, top, right, bottom in strips:
+                flank = rgb[top:bottom, left:right]
+                if raw_mask is not None:
+                    flank = flank[raw_mask[top:bottom, left:right] == 0]
+                pixels.append(flank.reshape(-1, 3))
+            flanks = np.concatenate(pixels)
+            if flanks.size and (flanks.max(axis=1) < 95).mean() >= 0.18 and flanks.std() > 28:
+                return "keep"
+    return "replace"
+
+
 def _page_colorfulness(rgb) -> float:
     return float(np.mean(rgb.max(axis=2) - rgb.min(axis=2)))
 
 
-def _is_colorful_cover_title(rgb, raw_mask, region, box, ring_std, *, page_colorfulness=None) -> bool:
+def _is_colorful_cover_title(
+    rgb,
+    raw_mask,
+    region,
+    box,
+    ring_std,
+    *,
+    page_colorfulness=None,
+    source_text: str = "",
+) -> bool:
     if getattr(region, "bubble_box", None) is not None or ring_std < RING_THRESHOLD:
         return False
     if page_colorfulness is None:
         page_colorfulness = _page_colorfulness(rgb)
     if page_colorfulness < 22.0:
         return False
+    if any(cue in source_text for cue in "「」『』“”？?…（）()"):
+        return False
+
+    height, width = rgb.shape[:2]
+    lines = getattr(region, "lines", None)
+    hiragana_count = len(re.findall(r"[\u3041-\u309f]", source_text))
+    cjk_count = len(re.findall(r"[\u3041-\u309f\u30a1-\u30ff\u3400-\u9fff]", source_text))
+    if hiragana_count >= 4 and hiragana_count / max(1, cjk_count) >= 0.72:
+        return False
+    if lines is not None and len(lines) and cjk_count >= 12:
+        thicknesses = [np.ptp(np.asarray(line).reshape(-1, 2), axis=0).min() for line in lines]
+        if np.median(thicknesses) < 0.045 * min(width, height):
+            return False
+
     x0, y0, x1, y1 = box
     if raw_mask is not None:
         pixels = rgb[y0:y1, x0:x1][raw_mask[y0:y1, x0:x1] > 0]
         if pixels.size >= 16 and np.median(pixels.max(axis=1) - pixels.min(axis=1)) >= 40.0:
             return True
-    height, width = rgb.shape[:2]
     return (x1 - x0) * (y1 - y0) >= 0.035 * width * height and ring_std >= 28.0
 
 
@@ -916,8 +1111,10 @@ class LiveEngine:
         target_lang: str = "en",
         image_format: str = "WEBP",
         image_quality: int = 88,
+        glossary: dict[str, str] | None = None,
     ) -> dict:
         started = perf_counter()
+        chapter_glossary = _glossary({"glossary": glossary})
         sfx_map = self.en_sfx_map if target_lang == "en" else self.sfx_map
         rgb = np.asarray(image)
         stage_started = perf_counter()
@@ -986,6 +1183,7 @@ class LiveEngine:
         else:
             language = "ja" if language == "auto" else language
             reads = {index: await asyncio.to_thread(self.vision.read_ja, image, box) for index, box in located}
+        await _read_missed_white_bubble_strips(self.vision, image, rgb, regions, raw_mask, reads, language)
         ocr_ms = _elapsed_ms(stage_started)
 
         resolved_model = resolve_model(model, self.profile, self.assets_root)
@@ -1008,6 +1206,7 @@ class LiveEngine:
                 box,
                 float(pixels.std(axis=0).max()) if pixels.size else 0.0,
                 page_colorfulness=page_colorfulness,
+                source_text=normalized,
             ):
                 skip_indices.add(index)
                 protected.append(_expanded_box(box, width, height, 5))
@@ -1026,9 +1225,17 @@ class LiveEngine:
                 sources[identity] = source
                 dialogue.append((bubble, regions[index]))
                 continue
-            x0, y0, x1, y1 = box
-            giant = (x1 - x0) * (y1 - y0) > 0.10 * width * height
-            style = "note" if sfx_mode == "replace" and giant else sfx_mode
+            style = _sfx_display_style(
+                rgb,
+                raw_mask,
+                regions[index],
+                box,
+                normalized,
+                sfx_mode,
+                width,
+                height,
+                known_sfx=bool(lookup_sfx(normalized, self.sfx_candidates)),
+            )
             bubble["sfx_mode"] = style
             if style != "replace":
                 skip_indices.add(index)
@@ -1043,8 +1250,19 @@ class LiveEngine:
 
         translations = {}
         translate_ms = redraw_ms = typeset_ms = 0.0
-        glossary_entries = self.en_glossary if target_lang == "en" else self.vi_glossary
-        glossary = {term: value for term, value in glossary_entries.items() if any(term in src for src in sources.values())}
+        glossary_entries = {**(self.en_glossary if target_lang == "en" else self.vi_glossary), **chapter_glossary}
+        active_glossary = {
+            term: value
+            for term, value in glossary_entries.items()
+            if any(term in src for src in sources.values())
+            or (
+                term in chapter_glossary
+                and any(
+                    term in pair.get("src", "") or term in (pair.get("text") or pair.get("vi") or "")
+                    for pair in context
+                )
+            )
+        }
         if mode == "web_redraw":
             redraw = _timed(
                 redraw_hybrid,
@@ -1059,7 +1277,15 @@ class LiveEngine:
             )
             if sources:
                 results = await asyncio.gather(
-                    _timed(self.llama.translate, resolved_model, language, sources, glossary, context, target_lang=target_lang),
+                    _timed(
+                        self.llama.translate,
+                        resolved_model,
+                        language,
+                        sources,
+                        active_glossary,
+                        context,
+                        target_lang=target_lang,
+                    ),
                     redraw,
                     return_exceptions=True,
                 )
@@ -1071,8 +1297,21 @@ class LiveEngine:
                 (repaired, _), redraw_ms = await redraw
         elif sources:
             translations, translate_ms = await _timed(
-                self.llama.translate, resolved_model, language, sources, glossary, context, target_lang=target_lang
+                self.llama.translate,
+                resolved_model,
+                language,
+                sources,
+                active_glossary,
+                context,
+                target_lang=target_lang,
             )
+
+        updated_glossary = dict(chapter_glossary)
+        if sources:
+            for original, english in getattr(self.llama, "last_extracted_names", {}).items():
+                if len(updated_glossary) >= GLOSSARY_LIMIT:
+                    break
+                updated_glossary.setdefault(original, english)
 
         for bubble in bubbles:
             if bubble["id"] in translations:
@@ -1121,6 +1360,7 @@ class LiveEngine:
             "model": resolved_model,
             "bubbles": bubbles,
             "context_out": context_out,
+            "glossary_out": updated_glossary,
             "image_base64": image_base64,
             "image_mime": mime if mode == "web_redraw" else None,
             "render_warning": bool(warnings),
@@ -1265,6 +1505,10 @@ async def _page_input(request):
             fields[part.name] = body.decode("utf-8")
     if "context_json" in fields:
         fields["context"] = json.loads(fields["context_json"])
+    if "glossary" in fields:
+        fields["glossary"] = json.loads(fields["glossary"])
+        if fields["glossary"] is None:
+            raise ValueError("glossary must be an object")
     return data, fields
 
 
@@ -1273,6 +1517,13 @@ def _field(fields: dict, name: str, choices: tuple[str, ...], default: str) -> s
     if value not in choices:
         raise ValueError(f"Invalid {name}; expected {' | '.join(choices)}")
     return value
+
+
+def _session_id(fields: dict) -> str:
+    value = fields.get("session_id", "")
+    if not isinstance(value, str):
+        raise ValueError("session_id must be a string")
+    return value.strip()[:64]
 
 
 def _context(fields: dict) -> list[dict[str, str]]:
@@ -1288,6 +1539,24 @@ def _context(fields: dict) -> list[dict[str, str]]:
             raise ValueError("context entries must contain a string 'text' or 'vi'")
         normalized.append({"src": pair["src"], "text": translated})
     return normalized
+
+
+def _glossary(fields: dict) -> dict[str, str]:
+    entries = fields.get("glossary")
+    if entries is None:
+        return {}
+    if not isinstance(entries, dict):
+        raise ValueError("glossary must be an object")
+    glossary: dict[str, str] = {}
+    for term, value in entries.items():
+        if not isinstance(term, str) or not isinstance(value, str):
+            continue
+        term, value = term.strip(), value.strip()
+        if 1 <= len(term) <= 32 and 1 <= len(value) <= 48:
+            glossary[term] = value
+            if len(glossary) == GLOSSARY_LIMIT:
+                break
+    return glossary
 
 
 @web.middleware
@@ -1327,13 +1596,20 @@ async def cors(request, handler):
 
 @dataclass
 class PageJob:
-    key: tuple[str, str, str, str, str, str, str]
+    key: tuple[str, str, str, str, str, str, str, str]
     image: Image.Image
     context: list
     future: asyncio.Future
     priority: str
     cache_generation: int
     started: bool = False
+    glossary: dict[str, str] = field(default_factory=dict)
+    session_id: str = ""
+    sessions: set[str] = field(init=False)
+
+    def __post_init__(self):
+        # An empty ID represents legacy callers that still expect cache writeback.
+        self.sessions = {self.session_id}
 
 
 class LiveService:
@@ -1344,6 +1620,7 @@ class LiveService:
         self.queue: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=24)
         self.sequence = count()
         self.cache: OrderedDict = OrderedDict()
+        self.cache_sessions: dict[tuple, set[str]] = {}
         self.cache_generation = 0
         self.inflight: dict = {}
 
@@ -1372,7 +1649,7 @@ class LiveService:
                 if job.started or job.future.done():
                     continue
                 job.started = True
-                _, _, language, mode, model, sfx_mode, target_lang = job.key
+                _, _, _, language, mode, model, sfx_mode, target_lang = job.key
                 result = await self.engine.translate_page(
                     job.image,
                     language,
@@ -1381,12 +1658,17 @@ class LiveService:
                     job.context,
                     sfx_mode=sfx_mode,
                     target_lang=target_lang,
+                    glossary=job.glossary,
                 )
                 result = {**result, "target_lang": target_lang}
-                if job.cache_generation == self.cache_generation:
+                if job.cache_generation == self.cache_generation and job.sessions:
                     self.cache[job.key] = result
+                    sessions = job.sessions - {""}
+                    if sessions:
+                        self.cache_sessions.setdefault(job.key, set()).update(sessions)
                     if len(self.cache) > CACHE_SIZE:
-                        self.cache.popitem(last=False)
+                        evicted_key, _ = self.cache.popitem(last=False)
+                        self.cache_sessions.pop(evicted_key, None)
                 job.future.set_result(result)
             except asyncio.CancelledError:
                 job.future.cancel()
@@ -1424,9 +1706,35 @@ class LiveService:
         )
 
     async def clear_cache(self, request):
+        session_id = ""
+        if request.can_read_body and request.content_type == "application/json":
+            try:
+                body = await request.text()
+                if body.strip():
+                    fields = json.loads(body)
+                    if not isinstance(fields, dict):
+                        raise ValueError("Expected a JSON object")
+                    session_id = _session_id(fields)
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=400)
+
+        if session_id:
+            cleared = 0
+            for key, sessions in list(self.cache_sessions.items()):
+                if session_id in sessions:
+                    sessions.remove(session_id)
+                    if not sessions:
+                        del self.cache[key]
+                        del self.cache_sessions[key]
+                        cleared += 1
+            for job in self.inflight.values():
+                job.sessions.discard(session_id)
+            return web.json_response({"status": "ok", "cleared": cleared, "session_id": session_id})
+
         cleared = len(self.cache)
         self.cache_generation += 1
         self.cache.clear()
+        self.cache_sessions.clear()
         return web.json_response({"status": "ok", "cleared": cleared})
 
     async def translate(self, request):
@@ -1439,24 +1747,60 @@ class LiveService:
             target_lang = _field(fields, "target_lang", TARGET_LANGUAGES, "en")
             priority = _field(fields, "priority", ("high", "prefetch"), "high")
             context = _context(fields)
+            glossary = _glossary(fields)
+            session_id = _session_id(fields)
             image_hash = fields.get("image_hash", "")
             if not isinstance(image_hash, str):
                 raise ValueError("image_hash must be a string")
             context_hash = sha256(compact(context).encode("utf-8")).hexdigest()
+            glossary_hash = sha256(compact(glossary).encode("utf-8")).hexdigest()
             image, body_sha = await asyncio.to_thread(_decode_and_hash, data)
         except (ValueError, BadHttpMessage, AssertionError) as error:
             return web.json_response({"error": str(error) or "Invalid page request"}, status=400)
 
-        key = (body_sha, context_hash, language, mode, model, sfx_mode, target_lang)
+        key = (body_sha, context_hash, glossary_hash, language, mode, model, sfx_mode, target_lang)
         if key in self.cache:
             self.cache.move_to_end(key)
+            if session_id:
+                self.cache_sessions.setdefault(key, set()).add(session_id)
             return web.json_response({**self.cache[key], "cached": True})
+        if session_id:
+            # Within the same tab session, reuse a pre-translated page even if chapter glossary/context grew.
+            match_tail = (language, mode, model, sfx_mode, target_lang)
+            for cached_key in reversed(self.cache):
+                if (
+                    cached_key[0] == body_sha
+                    and cached_key[3:] == match_tail
+                    and session_id in self.cache_sessions.get(cached_key, ())
+                ):
+                    self.cache.move_to_end(cached_key)
+                    return web.json_response({**self.cache[cached_key], "cached": True})
         job = self.inflight.get(key)
+        if job is None and session_id:
+            match_tail = (language, mode, model, sfx_mode, target_lang)
+            for inflight_key, candidate in self.inflight.items():
+                if (
+                    inflight_key[0] == body_sha
+                    and inflight_key[3:] == match_tail
+                    and session_id in candidate.sessions
+                ):
+                    job = candidate
+                    key = inflight_key
+                    break
         is_new = job is None
         if is_new or (priority == "high" and job.priority == "prefetch" and not job.started):
             if is_new:
                 future = asyncio.get_running_loop().create_future()
-                job = PageJob(key, image, context, future, priority, self.cache_generation)
+                job = PageJob(
+                    key,
+                    image,
+                    context,
+                    future,
+                    priority,
+                    self.cache_generation,
+                    glossary=glossary,
+                    session_id=session_id,
+                )
             try:
                 self.queue.put_nowait((0 if priority == "high" else 1, next(self.sequence), job))
             except asyncio.QueueFull:
@@ -1465,6 +1809,8 @@ class LiveService:
             else:
                 job.priority = priority
                 self.inflight[key] = job
+        if not is_new:
+            job.sessions.add(session_id)
         result = await asyncio.shield(job.future)
         return web.json_response({**result, "cached": False})
 

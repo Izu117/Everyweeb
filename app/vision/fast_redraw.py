@@ -12,6 +12,7 @@ _KERNEL_3 = np.ones((3, 3), dtype=np.uint8)
 _KERNEL_5 = np.ones((5, 5), dtype=np.uint8)
 _KERNEL_7 = np.ones((7, 7), dtype=np.uint8)
 _KERNEL_11 = np.ones((11, 11), dtype=np.uint8)
+_KERNEL_15 = np.ones((15, 15), dtype=np.uint8)
 
 
 def _elapsed_ms(started):
@@ -128,7 +129,7 @@ async def _inpaint_crop(rgb, box, mask, lama, inpainter_config, max_crop_size):
     return crop_repaired[region_slice]
 
 
-def _detect_solid_white_bubble(rgb, box, base, bubble_box, *, std_threshold=14.0):
+def _solid_white_bubble_interior(rgb, box, base, bubble_box, *, std_threshold):
     x0, y0, x1, y1 = box
     a, b, c, d = _expanded_box(tuple(map(int, bubble_box)), rgb.shape[1], rgb.shape[0], 0)
     left, top, right, bottom = max(x0, a), max(y0, b), min(x1, c), min(y1, d)
@@ -163,14 +164,73 @@ def _detect_solid_white_bubble(rgb, box, base, bubble_box, *, std_threshold=14.0
     cv2.drawContours(interior, contours, -1, 255, cv2.FILLED)
     interior = cv2.erode(interior, _KERNEL_11, borderType=cv2.BORDER_CONSTANT, borderValue=0)
     delta = np.abs(bubble_rgb.astype(np.int16) - color).max(axis=2)
+    return (a, b, c, d), interior, delta, color, ctd_mask
+
+
+def _detect_solid_white_bubble(rgb, box, base, bubble_box, *, std_threshold=14.0):
+    result = _solid_white_bubble_interior(rgb, box, base, bubble_box, std_threshold=std_threshold)
+    if result is None:
+        return None
+    (a, b, c, d), interior, delta, color, _ = result
     dark = np.where((delta > 35) & (interior > 0), 255, 0).astype(np.uint8)
     ink = cv2.dilate(dark, _KERNEL_5) & interior
 
+    x0, y0, x1, y1 = box
     left, top, right, bottom = min(x0, a), min(y0, b), max(x1, c), max(y1, d)
     combined = np.zeros((bottom - top, right - left), dtype=np.uint8)
     combined[b - top:d - top, a - left:c - left] = ink
     combined[y0 - top:y1 - top, x0 - left:x1 - left] |= base
     return (left, top, right, bottom), combined, color
+
+
+def find_missed_white_bubble_strips(
+    rgb, region, raw_mask, *, std_threshold=14.0,
+) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Locate dark text columns inside a solid-white bubble missed by the detector."""
+    bubble_box = getattr(region, "bubble_box", None)
+    if bubble_box is None:
+        return []
+    height, width = rgb.shape[:2]
+    box = clamped_box(region, width, height)
+    if box[0] >= box[2] or box[1] >= box[3]:
+        return []
+    base = _region_mask(region, box, raw_mask)
+    result = _solid_white_bubble_interior(rgb, box, base, bubble_box, std_threshold=std_threshold)
+    if result is None:
+        return []
+    (a, b, c, d), interior, delta, _, ctd_mask = result
+    if raw_mask is not None:
+        ctd_mask = (raw_mask[b:d, a:c] != 0).astype(np.uint8)
+    ctd_dilated = cv2.dilate(ctd_mask, _KERNEL_15)
+    dark = ((delta > 35) & (interior > 0) & (ctd_dilated == 0)).astype(np.uint8)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+
+    columns = []
+    for x, y, w, h, area in sorted(stats[1:].tolist()):
+        if area < 15:
+            continue
+        if columns and x <= columns[-1][2] + 16:
+            left, top, right, bottom, count = columns[-1]
+            columns[-1] = (left, min(top, y), max(right, x + w), max(bottom, y + h), count + area)
+        else:
+            columns.append((x, y, x + w, y + h, area))
+
+    strips = []
+    for left, top, right, bottom, count in reversed(columns):
+        if count < 40 or right - left < 12 or bottom - top < 16:
+            continue
+        if a + right <= box[0] + 6:
+            side = "left"
+        elif a + left >= box[2] - 6:
+            side = "right"
+        else:
+            continue
+        strips.append(
+            (side, (max(a, a + left - 4), max(b, b + top - 4), min(c, a + right + 4), min(d, b + bottom + 4)))
+        )
+        if len(strips) == 2:
+            break
+    return strips
 
 
 def _uniform_fill_mask(rgb, region, box, mask, color):
@@ -218,6 +278,47 @@ def _uniform_fill_mask(rgb, region, box, mask, color):
 def _refine_non_uniform_mask(mask):
     closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _KERNEL_5)
     return cv2.dilate(closed, _KERNEL_5, iterations=1)
+
+
+def _expand_colored_glow_mask(rgb, box, mask, excluded=()):
+    """Capture thick colored outer glows around floating dialogue text."""
+    height, width = rgb.shape[:2]
+    left, top, right, bottom = _expanded_box(box, width, height, 18)
+    x0, y0, x1, y1 = box
+    area = rgb[top:bottom, left:right]
+    expanded = np.zeros(area.shape[:2], dtype=np.uint8)
+    expanded[y0 - top:y1 - top, x0 - left:x1 - left] = mask
+    inner = cv2.dilate(expanded, _KERNEL_3)
+    halo_ring = cv2.bitwise_and(cv2.dilate(expanded, _KERNEL_15), cv2.bitwise_not(inner)) > 0
+    if np.count_nonzero(halo_ring) < 24:
+        return box, mask
+    ring_rgb = area[halo_ring]
+    ring_chroma = ring_rgb.max(axis=1).astype(np.int16) - ring_rgb.min(axis=1).astype(np.int16)
+    if float(np.median(ring_chroma)) < 45.0:
+        return box, mask
+    sat_pixels = ring_rgb[ring_chroma >= 45]
+    if sat_pixels.size < 24:
+        return box, mask
+    glow_color = np.median(sat_pixels, axis=0)
+    chroma = area.max(axis=2).astype(np.int16) - area.min(axis=2).astype(np.int16)
+    dist = np.abs(area.astype(np.float32) - glow_color).max(axis=2)
+    near_text = cv2.dilate(expanded, _KERNEL_15, iterations=2) > 0
+    glow_candidates = ((chroma >= 35) & (dist <= 55.0) & near_text).astype(np.uint8)
+    if not np.any(glow_candidates):
+        return box, mask
+    _, labels = cv2.connectedComponents(
+        cv2.bitwise_or(glow_candidates, (expanded > 0).astype(np.uint8)), connectivity=8
+    )
+    seed_labels = np.unique(labels[inner > 0])
+    seed_labels = seed_labels[seed_labels != 0]
+    if not seed_labels.size:
+        return box, mask
+    connected_glow = np.isin(labels, seed_labels).astype(np.uint8) * 255
+    merged = cv2.bitwise_or(expanded, cv2.dilate(connected_glow, _KERNEL_5))
+    new_box = (left, top, right, bottom)
+    for protected in excluded:
+        _exclude_box(merged, new_box, protected)
+    return new_box, merged
 
 
 def _clusters(regions, width, height):
@@ -312,6 +413,8 @@ async def redraw_hybrid(
             repaired[y0:y1, x0:x1][selected] = color
             filled.append((box, selected))
         else:
+            if bubble_box is None:
+                box, mask = _expand_colored_glow_mask(rgb, box, mask, excluded)
             non_uniform.append((box, mask))
 
     cluster_count = 0

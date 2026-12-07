@@ -38,6 +38,7 @@ jobs:
         run: |
           node --check extension/background.js
           node --check extension/content.js
+          node --check extension/page_bridge.js
           node --check extension/popup.js
 
       - name: Verify extension manifest and i18n key parity
@@ -60,6 +61,8 @@ jobs:
               used.update(re.findall(r'\bt\("([A-Za-z0-9_]+)"', (root / name).read_text(encoding="utf-8")))
 
           missing = used - en
+          unused = en - used
           assert not missing, f"Missing i18n keys: {missing}"
-          print(f"Verified {len(used)} i18n keys across EN and VI.")
+          assert not unused, f"Unused i18n keys: {unused}"
+          print(f"Verified {len(used)} i18n keys across EN and VI (100% parity).")
           PY

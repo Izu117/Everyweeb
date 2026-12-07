@@ -43,9 +43,11 @@ class FolderCliTests(unittest.IsolatedAsyncioTestCase):
             _save_page(in_dir / "02.png", (240, 240, 240))
 
             seen_contexts = []
+            seen_glossaries = []
 
             async def fake_translate(image, **kwargs):
                 seen_contexts.append(list(kwargs["context"]))
+                seen_glossaries.append(dict(kwargs.get("glossary") or {}))
                 idx = len(seen_contexts)
                 return {
                     "status": "ok",
@@ -53,6 +55,7 @@ class FolderCliTests(unittest.IsolatedAsyncioTestCase):
                     "model": "qwen3_4b",
                     "bubbles": [{"id": "b001", "text": f"Line {idx}"}],
                     "context_out": [{"src": f"src{idx}", "text": f"Line {idx}"}],
+                    "glossary_out": {"リナ": "Rina"} if idx == 1 else {"リナ": "Rina", "健": "Ken"},
                     "image_base64": _png_b64((200, 220, 255)),
                     "render_warning_count": 0,
                     "timings": {"total_ms": 50.0},
@@ -66,6 +69,8 @@ class FolderCliTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((out_dir / "summary.json").is_file())
             self.assertEqual(seen_contexts[0], [])
             self.assertEqual(seen_contexts[1], [{"src": "src1", "text": "Line 1"}])
+            self.assertEqual(seen_glossaries[0], {})
+            self.assertEqual(seen_glossaries[1], {"リナ": "Rina"})
 
             # Resume skips existing rendered pages without re-calling the engine.
             engine.translate_page.reset_mock()

@@ -10,7 +10,7 @@ const DEFAULT_SETTINGS = {
 };
 
 const MAX_CONCURRENT = 2;
-const MAX_QUEUE = 6;
+const MAX_QUEUE = 18;
 const HEALTH_TIMEOUT_MS = 3000;
 const CLEAR_TIMEOUT_MS = 10000;
 const IMAGE_TIMEOUT_MS = 30000;
@@ -22,6 +22,39 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
 const queue = [];
 const activeJobs = new Set();
 const tabGeneration = new Map();
+const tabSessions = new Map(); // tabId -> "tab-<tabId>-<random>", mirrored in chrome.storage.session
+const translatedTabs = new Set(); // tabs that have pages cached on the server
+const SESSION_STORAGE_KEY = "everyweebTabSessions";
+let sessionStoreLoaded = null;
+
+function loadTabSessions() {
+  if (!sessionStoreLoaded) {
+    sessionStoreLoaded = (chrome.storage.session?.get({ [SESSION_STORAGE_KEY]: {} }) || Promise.resolve({}))
+      .then((stored) => {
+        const map = stored?.[SESSION_STORAGE_KEY];
+        if (map && typeof map === "object") {
+          for (const [key, value] of Object.entries(map)) {
+            const id = Number(key);
+            if (Number.isInteger(id) && typeof value === "string" && value) {
+              if (!tabSessions.has(id)) tabSessions.set(id, value);
+              translatedTabs.add(id);
+            }
+          }
+        }
+      })
+      .catch(() => {});
+  }
+  return sessionStoreLoaded;
+}
+
+function persistTabSessions() {
+  if (!chrome.storage.session?.set) return;
+  const serialized = {};
+  for (const [id, sessionId] of tabSessions.entries()) {
+    if (translatedTabs.has(id)) serialized[String(id)] = sessionId;
+  }
+  chrome.storage.session.set({ [SESSION_STORAGE_KEY]: serialized }).catch(() => {});
+}
 let activeCount = 0;
 let sequence = 0;
 let keepAliveTimer = null;
@@ -243,6 +276,24 @@ async function withReferer(imageUrl, referer, task) {
   }
 }
 
+function sleepWithSignal(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason || new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 async function downloadImage(imageUrl, senderTabUrl, jobSignal) {
   const image = parseHttpUrl(imageUrl);
   const page = parseHttpUrl(senderTabUrl);
@@ -252,8 +303,14 @@ async function downloadImage(imageUrl, senderTabUrl, jobSignal) {
   try {
     return await attempt({ credentials });
   } catch (error) {
-    const refused = error.status === 401 || error.status === 403;
-    if (jobSignal.aborted || !(refused || error.textResponse)) throw error;
+    if (jobSignal.aborted) throw error;
+    if (error.status === 429 || error.status === 503) {
+      await sleepWithSignal(2500, jobSignal);
+      return attempt({ credentials, cache: "reload" });
+    }
+    // Some image CDNs answer 404 instead of 403 when Referer is omitted.
+    const refused = error.status === 401 || error.status === 403 || error.status === 404;
+    if (!(refused || error.textResponse)) throw error;
     const retry = { credentials, cache: "reload" };
     if (page && chrome.declarativeNetRequest?.updateSessionRules) {
       return withReferer(image, `${page.origin}/`, () => attempt(retry));
@@ -277,12 +334,42 @@ async function loadImageBytes({ imageUrl, fallbackBase64 }, senderTabUrl, signal
   throw failure;
 }
 
+// One stable id per tab, persisted in chrome.storage.session across MV3 worker restarts.
+async function getTabSessionId(tabId) {
+  await loadTabSessions();
+  let sessionId = tabSessions.get(tabId);
+  if (!sessionId) {
+    sessionId = `tab-${tabId}-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    tabSessions.set(tabId, sessionId);
+  }
+  return sessionId;
+}
+
+function sanitizeGlossary(value) {
+  const out = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+  let count = 0;
+  for (const [rawKey, rawValue] of Object.entries(value)) {
+    if (count >= 48) break;
+    if (typeof rawKey !== "string" || typeof rawValue !== "string") continue;
+    const key = rawKey.trim();
+    const val = rawValue.trim();
+    if (!key || !val || key.length > 32 || val.length > 48) continue;
+    out[key] = val;
+    count += 1;
+  }
+  return out;
+}
+
 async function translate(job) {
   const { signal } = job.controller;
   const bytes = await loadImageBytes(job.payload, job.senderTabUrl, signal);
   if (bytes.length > MAX_IMAGE_BYTES) throw new Error(t("errImageTooLarge"));
   const imageHash = await sha256Hex(bytes);
   const { language, model, context, sfxMode, targetLang } = job.payload;
+  const sessionId = await getTabSessionId(job.tabId);
+  translatedTabs.add(job.tabId);
+  persistTabSessions();
   const result = await callServer(
     "/v1/translate-page",
     {
@@ -298,6 +385,8 @@ async function translate(job) {
         image_hash: imageHash,
         priority: job.priority,
         context: Array.isArray(context) ? context.slice(-10) : [],
+        glossary: sanitizeGlossary(job.payload.glossary),
+        session_id: sessionId,
       }),
     },
     TRANSLATE_TIMEOUT_MS,
@@ -305,6 +394,15 @@ async function translate(job) {
   );
   if (result.status !== "ok") {
     throw new Error(result.error || result.message || t("errTranslateFailed"));
+  }
+  if (job.payload.precacheOnly) {
+    return {
+      status: result.status,
+      cached: Boolean(result.cached),
+      context_out: Array.isArray(result.context_out) ? result.context_out : [],
+      glossary_out: result.glossary_out || {},
+      timings: result.timings || {},
+    };
   }
   return result;
 }
@@ -407,9 +505,22 @@ function enqueue(payload, tabId, senderTabUrl, sendResponse) {
   trimQueue();
 }
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+chrome.tabs.onRemoved.addListener(async (tabId) => {
   tabGeneration.delete(tabId);
   dropJobs((job) => job.tabId === tabId);
+  await loadTabSessions();
+  const sessionId = tabSessions.get(tabId);
+  tabSessions.delete(tabId);
+  const hadCache = translatedTabs.delete(tabId);
+  persistTabSessions();
+  // Closing a reader tab frees its translated pages in the server's RAM cache.
+  if (hadCache && sessionId) {
+    callServer(
+      "/v1/cache/clear",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: sessionId }) },
+      CLEAR_TIMEOUT_MS
+    ).catch(() => {});
+  }
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -433,10 +544,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return reply(callServer("/health", { cache: "no-store" }, HEALTH_TIMEOUT_MS));
     case "CLEAR_CACHE":
       if (sender.tab) return forbid();
-      return reply(callServer("/v1/cache/clear", { method: "POST" }, CLEAR_TIMEOUT_MS));
+      return reply(
+        callServer("/v1/cache/clear", { method: "POST" }, CLEAR_TIMEOUT_MS).then(async (data) => {
+          try {
+            const tabs = await chrome.tabs.query({});
+            tabs.forEach((tab) => chrome.tabs.sendMessage(tab.id, { type: "CLEAR_GLOSSARY" }).catch(() => {}));
+          } catch {
+            // Best effort.
+          }
+          return data;
+        })
+      );
     case "TRANSLATE_IMAGE":
       enqueue(message, tabId, sender.tab?.url || "", sendResponse);
       return true;
+    case "CAPTURE_CANVAS_REGION": {
+      if (!sender.tab || sender.tab.windowId == null || !sender.tab.active) {
+        sendResponse({ ok: false, error: t("errTabNotVisible") });
+        return false;
+      }
+      chrome.tabs.captureVisibleTab(sender.tab.windowId, { format: "png" }).then(
+        (dataUrl) => sendResponse({ ok: true, dataUrl }),
+        (error) => sendResponse({ ok: false, error: error?.message || t("errTabCaptureFailed") })
+      );
+      return true;
+    }
     case "SET_PRIORITY": {
       const job = queue.find((j) => j.tabId === tabId && j.requestId === message.requestId);
       if (job) job.priority = message.priority === "prefetch" ? "prefetch" : "high";

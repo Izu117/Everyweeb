@@ -68,6 +68,7 @@ async def translate_folder(
         engine = LiveEngine(root, profile=profile, glossary_path=glossary_path)
 
     context: list[dict[str, str]] = []
+    glossary: dict[str, str] = {}
     pages_summary = []
     await engine.start(preload=True, language=language, model=model)
     try:
@@ -91,6 +92,7 @@ async def translate_folder(
                 target_lang=target_lang,
                 image_format=image_format.upper(),
                 image_quality=quality,
+                glossary=glossary,
             )
             encoded = result.get("image_base64")
             if not encoded:
@@ -100,6 +102,8 @@ async def translate_folder(
             temp.replace(out_path)
 
             context = (context + result.get("context_out", []))[-10:]
+            if isinstance(result.get("glossary_out"), dict):
+                glossary = dict(result["glossary_out"])
             timings = result.get("timings", {})
             total_s = timings.get("total_ms", 0.0) / 1000.0
             print(

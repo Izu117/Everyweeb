@@ -29,6 +29,9 @@
   "sfxNote": { "message": "Giữ SFX gốc + ghi chú" },
   "sfxKeep": { "message": "Giữ nguyên SFX gốc" },
   "btnTranslateNow": { "message": "Dịch trang đang xem" },
+  "btnPretranslateChapter": { "message": "Dịch trước cả bộ (Nền)" },
+  "btnStopPretranslateProgress": { "message": "Dừng dịch cả bộ ($1/$2)" },
+  "btnStopPretranslateRemaining": { "message": "Dừng dịch cả bộ (còn $1)" },
   "btnToggleOriginal": { "message": "Ẩn / Hiện bản dịch (Alt+V)" },
   "btnClearCache": { "message": "Xóa cache server" },
   "summaryServerUrl": { "message": "Địa chỉ server" },
@@ -46,6 +49,10 @@
   "noticeNoPagesVisible": { "message": "Không thấy trang truyện nào trong khung nhìn." },
   "noticeTranslatingAutoOff": { "message": "Đang dịch $1 trang. Bật công tắc trên để tự dịch khi lướt tiếp." },
   "noticeTranslating": { "message": "Đang xử lý $1 trang trong khung nhìn." },
+  "noticePretranslateStopped": { "message": "Đã dừng dịch cả bộ. Các trang đang xử lý sẽ hoàn tất." },
+  "noticePretranslateDynamicViewer": { "message": "Trình đọc canvas này nạp trang động khi lật — chỉ cần bật Tự động dịch để dịch mượt khi đọc." },
+  "noticePretranslateNone": { "message": "Tất cả trang đã được dịch xong hoặc chưa thấy trang truyện nào." },
+  "noticePretranslateStarted": { "message": "Đang dịch trước $1/$2 trang trong nền (tối đa 2 trang cùng lúc). Bấm lại để dừng." },
   "noticeShowingOriginal": { "message": "Đang xem bản gốc." },
   "noticeShowingTranslated": { "message": "Đang xem bản dịch." },
   "noticeCacheCleared": { "message": "Đã xóa $1 trang trong cache." },
@@ -67,5 +74,9 @@
   "errExtensionUpdated": { "message": "Tiện ích vừa cập nhật. Hãy tải lại trang." },
   "errWorkerDisconnected": { "message": "Tiến trình nền bị ngắt. Hãy thử lại." },
   "errNoImageReturned": { "message": "Server không trả về ảnh đã dịch." },
-  "errRenderImage": { "message": "Không hiển thị được ảnh đã dịch." }
+  "errRenderImage": { "message": "Không hiển thị được ảnh đã dịch." },
+  "errPretranslateStart": { "message": "Không thể bắt đầu dịch trước cả bộ." },
+  "errCanvasReadFailed": { "message": "Không đọc được canvas. Hãy để cả trang trong khung nhìn rồi bấm Thử lại." },
+  "errTabNotVisible": { "message": "Tab không ở chế độ hiển thị." },
+  "errTabCaptureFailed": { "message": "Không chụp được tab." }
 }

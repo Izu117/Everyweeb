@@ -20,11 +20,11 @@
   - **RT-DETR-v2** (`ogkalu/comic-text-and-bubble-detector`) + **Comic Text Detector** for accurate bubble containment and reading order.
   - **Hayai OCR v2.7 Supernova** for fast Japanese dialogue & SFX, paired with **`ocr_ar_48px`** for Traditional/Simplified Chinese bubbles.
 - **Clean Redraw & Comic Lettering**:
-  - Instant solid-white bubble interior wipe (0 LaMa calls on standard speech bubbles, preserving black outlines).
-  - Native-DPI `lama_large_512px` patch inpainting with Gaussian feathering only for patterned/screentone backgrounds.
-  - Contour-aware diamond English lettering (`15–36 px`, up to `46 px` in large bubbles) and Vietnamese lettering using SIL OFL fonts.
-- **Localized Browser Extension (MV3)**: English by default, automatically switches to your browser locale (`_locales/en` and `_locales/vi`). Supports scroll readers, single-page SPA readers, smart prefetching, and `Alt+V` original/translation toggle.
-- **Compact Folder CLI**: Translate an entire local chapter folder with rolling 10-line context and optional custom glossary.
+  - Instant solid-white bubble interior wipe (0 LaMa calls on standard speech bubbles, preserving black outlines) plus missed-column OCR recovery inside wide white bubbles.
+  - Native-DPI `lama_large_512px` patch inpainting with Gaussian feathering and colored-glow aura cleanup for floating dialogue on full-color pages, while keeping bold cover titles and brush SFX intact.
+  - Contour-aware diamond English lettering (`15–36 px`, up to `46 px` in large bubbles) with translucent/skinny-bubble fallback, 8 px page-edge safety margins, and Vietnamese lettering using SIL OFL fonts.
+- **Localized Browser Extension (MV3)**: English by default, automatically switches to your browser locale (`_locales/en` and `_locales/vi`). Supports long-strip lazy-load readers, single-page JS gallery readers, `<canvas>` readers, 5-page prefetching, **Background Chapter Pre-translate**, **Auto Chapter Glossary**, automatic per-tab RAM cache purge on close, and `Alt+V` original/translation toggle.
+- **Compact Folder CLI**: Translate an entire local chapter folder with rolling 10-line context, automatic chapter name glossary propagation, and optional custom glossary.
 
 ---
 
@@ -51,7 +51,7 @@
 - [uv](https://docs.astral.sh/uv/) (recommended, auto-installs portable Python 3.11) **or** Python 3.11+ on `PATH`
 
 ### 1. Download & Install
-1. Download **`Everyweeb-v1.0.1-Windows.zip`** from the [Latest Release](https://github.com/Izu117/Everyweeb/releases/latest) *(or clone this repo)* and extract it to a folder (e.g., `C:\Everyweeb`).
+1. Download **`Everyweeb-v1.1.0-Windows.zip`** from the [Latest Release](https://github.com/Izu117/Everyweeb/releases/latest) *(or clone this repo)* and extract it to a folder (e.g., `C:\Everyweeb`).
 2. Double-click **`Install.bat`**, or run in PowerShell:
 
 ```powershell

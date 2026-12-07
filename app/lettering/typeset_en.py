@@ -276,10 +276,13 @@ def _detected_interior(plate, bounds, anchor):
     votes = np.bincount(labels[seed].ravel(), minlength=count)
     votes[0] = 0
     identity = int(votes.argmax())
-    if not identity or votes[identity] < 0.5 * flat[seed].size:
+    if not identity or votes[identity] < 0.45 * flat[seed].size:
         return None
+    contours, _ = cv2.findContours((labels == identity).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros_like(flat)
+    cv2.drawContours(filled, contours, -1, 255, cv2.FILLED)
     return cv2.erode(
-        (labels == identity).astype(np.uint8),
+        filled,
         np.ones((7, 7), np.uint8),
         borderType=cv2.BORDER_CONSTANT,
         borderValue=0,
@@ -290,12 +293,36 @@ def _english_surface(plate, bubble, kind, rectangles, size, blocked):
     anchor = pixel_box(bubble, size)
     bounds = bubble.get("bubble_box")
     mask = _detected_interior(plate, bounds, anchor) if bounds else None
-    if mask is not None:
+    if bounds and (mask is None or mask.mean() < 0.35):
+        x0, y0, x1, y1 = bounds
+        width, height = x1 - x0, y1 - y0
+        ellipse = np.zeros((height, width), dtype=np.uint8)
+        cv2.ellipse(
+            ellipse,
+            (width // 2, height // 2),
+            (round(0.44 * width), round(0.44 * height)),
+            0,
+            0,
+            360,
+            255,
+            -1,
+        )
+        mask = ellipse.astype(bool)
+        kind = "colored_bubble"
+    elif mask is not None:
         if kind == "artwork":
             x0, y0, x1, y1 = anchor
             kind = "white_bubble" if np.median(plate[y0:y1, x0:x1]) >= 235 else "colored_bubble"
     elif kind == "artwork":
         bounds = _expand_uniform(plate, anchor, blocked)
+        bx0, by0, bx1, by1 = bounds
+        bw, bh = bx1 - bx0, by1 - by0
+        if bh >= 2.2 * bw and bw < round(size[0] * 0.14):
+            target_w = min(round(bw * 2.0), round(size[0] * 0.24))
+            cx = (bx0 + bx1) // 2
+            bx0 = max(6, min(size[0] - 6 - target_w, cx - target_w // 2))
+            bx1 = min(size[0] - 6, bx0 + target_w)
+            bounds = (bx0, by0, bx1, by1)
         mask = np.ones((bounds[3] - bounds[1], bounds[2] - bounds[0]), dtype=bool)
     else:
         rectangles = rectangles or [anchor]
@@ -306,6 +333,12 @@ def _english_surface(plate, bubble, kind, rectangles, size, blocked):
             mask[b - y0:d - y0, a - x0:c - x0] = True
 
     x0, y0, x1, y1 = bounds
+    pad_edge = 8
+    cx0, cy0 = max(pad_edge, x0), max(pad_edge, y0)
+    cx1, cy1 = min(size[0] - pad_edge, x1), min(size[1] - pad_edge, y1)
+    if cx1 > cx0 + 8 and cy1 > cy0 + 8 and (cx0, cy0, cx1, cy1) != (x0, y0, x1, y1):
+        mask = mask[cy0 - y0:cy1 - y0, cx0 - x0:cx1 - x0]
+        x0, y0, x1, y1 = bounds = (cx0, cy0, cx1, cy1)
     for a, b, c, d in blocked:
         left, top, right, bottom = max(x0, a), max(y0, b), min(x1, c), min(y1, d)
         if left < right and top < bottom:
@@ -388,9 +421,7 @@ def letter_english_page(image, plate, bubbles, protected=()):
             )
             if layout is None:
                 bubble["render_warning"] = "text did not fit"
-                anchor = pixel_box(bubble, image.size)
-                if anchor[2] - anchor[0] < 48:
-                    fallbacks.append((bubble, text, surface))
+                fallbacks.append((bubble, text, surface))
                 continue
             layout.update(ink=typeset.INK, rendered=True, box=rect, container=surface)
             for (line, x, y), ink in zip(layout["runs"], layout["ink_boxes"]):
@@ -469,7 +500,15 @@ def fit_live_fallback(image, plate, bubble, occupied, protected=()):
     if not text:
         return False
     prior = bubble.get("layout", {})
-    rect = prior.get("box", pixel_box(bubble, image.size))
+    raw_rect = prior.get("box", pixel_box(bubble, image.size))
+    rect = (
+        max(4, raw_rect[0]),
+        max(4, raw_rect[1]),
+        min(image.width - 4, raw_rect[2]),
+        min(image.height - 4, raw_rect[3]),
+    )
+    if rect[2] <= rect[0] + 8 or rect[3] <= rect[1] + 8:
+        rect = raw_rect
     blocked = [*occupied, *protected]
     expanded = _expand_uniform(plate, rect, blocked)
     clear = dict.fromkeys(typeset.clear_art_rectangles(rect, blocked) + typeset.clear_art_rectangles(expanded, blocked))

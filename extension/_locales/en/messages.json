@@ -29,6 +29,9 @@
   "sfxNote": { "message": "Keep original + note" },
   "sfxKeep": { "message": "Keep original SFX" },
   "btnTranslateNow": { "message": "Translate visible pages" },
+  "btnPretranslateChapter": { "message": "Pre-translate chapter (Background)" },
+  "btnStopPretranslateProgress": { "message": "Stop pre-translating ($1/$2)" },
+  "btnStopPretranslateRemaining": { "message": "Stop pre-translating ($1 left)" },
   "btnToggleOriginal": { "message": "Show / Hide translation (Alt+V)" },
   "btnClearCache": { "message": "Clear server cache" },
   "summaryServerUrl": { "message": "Server address" },
@@ -46,6 +49,10 @@
   "noticeNoPagesVisible": { "message": "No manga pages visible in the viewport." },
   "noticeTranslatingAutoOff": { "message": "Translating $1 page(s). Turn on the switch above for automatic mode." },
   "noticeTranslating": { "message": "Translating $1 visible page(s)." },
+  "noticePretranslateStopped": { "message": "Stopped background pre-translation. In-progress pages will still finish." },
+  "noticePretranslateDynamicViewer": { "message": "This canvas reader loads pages on demand as you turn them — enable Auto-translate for seamless reading." },
+  "noticePretranslateNone": { "message": "All pages are already translated or no manga pages were found." },
+  "noticePretranslateStarted": { "message": "Pre-translating $1/$2 page(s) in the background (up to 2 at once). Click again to stop." },
   "noticeShowingOriginal": { "message": "Showing original pages." },
   "noticeShowingTranslated": { "message": "Showing translated pages." },
   "noticeCacheCleared": { "message": "Cleared $1 cached page(s)." },
@@ -67,5 +74,9 @@
   "errExtensionUpdated": { "message": "Extension updated. Reload this tab." },
   "errWorkerDisconnected": { "message": "Background worker disconnected. Try again." },
   "errNoImageReturned": { "message": "Server returned no rendered image." },
-  "errRenderImage": { "message": "Could not display translated image." }
+  "errRenderImage": { "message": "Could not display translated image." },
+  "errPretranslateStart": { "message": "Could not start background chapter pre-translation." },
+  "errCanvasReadFailed": { "message": "Could not read canvas. Keep the full page in view and click Retry." },
+  "errTabNotVisible": { "message": "Tab is not active or visible." },
+  "errTabCaptureFailed": { "message": "Could not capture visible tab." }
 }

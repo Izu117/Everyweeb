@@ -4,7 +4,16 @@
   const MIN_NATURAL_WIDTH = 350;
   const MIN_NATURAL_HEIGHT = 400;
   const MIN_RENDERED_SIZE = 200;
-  const PREFETCH_COUNT = 2;
+  const PREFETCH_COUNT = 5;
+  const PRETRANSLATE_INFLIGHT = 2;
+  const BRIDGE_REQ_TYPE = "EVERYWEEB_CHAPTER_URLS_REQ";
+  const BRIDGE_RES_TYPE = "EVERYWEEB_CHAPTER_URLS_RES";
+  const BRIDGE_TIMEOUT_MS = 200;
+  const CANVAS_SETTLE_MS = 350;
+  const CANVAS_TURN_CHECK_MS = 250;
+  const SIGNATURE_SIZE = 32;
+  const BLANK_RANGE = 6; // per-channel spread under which a sampled canvas counts as empty
+  const PAGE_TURN_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space", "PageUp", "PageDown"]);
   const CONTEXT_LIMIT = 10;
   const VIEW_MARGIN = "200px";
   const SCAN_THROTTLE_MS = 200;
@@ -16,7 +25,7 @@
   const IMAGE_DATA_URL = /^data:image\/(webp|png|jpeg|gif);base64,/i;
   const HREF_WATCH_MS = 1000;
 
-  const records = new Map();
+  const records = new Map(); // <img> or <canvas> -> record (the field is still called `img`)
   const awaitingLoad = new WeakSet();
   const hostRefCount = new Map();
   const host = location.hostname;
@@ -34,6 +43,81 @@
   let requestSequence = 0;
   let scanTimer = null;
   let syncFrame = null;
+  let pretranslateActive = false;
+  let pretranslatePath = "";
+  let pretranslateQueue = [];
+  let lastChapterPath = "";
+  let canvasTurnTimer = null;
+  let bridgeSeq = 0;
+  let bridgeChapter = { path: "", source: "none", urls: [], currentIndex: 0, fetchedAt: 0 };
+  const urlRecords = new Map(); // URL -> { status: "pending"|"done"|"error", requestId, cooldownUntil, contextOut }
+
+  // ---------- Chapter glossary ----------
+
+  const GLOSSARY_MAX = 48;
+  let chapterGlossary = {};
+  let glossaryStorageKey = "";
+
+  function getSeriesKey() {
+    let path = location.pathname;
+    path = path.replace(/\/page\/\d+\/?$/i, "");
+    path = path.replace(/\/\d{1,3}\/?$/, ""); // short page numbers only; long IDs stay intact
+    path = path.replace(/\/+$/, "");
+    return location.origin + path;
+  }
+
+  const currentGlossaryKey = () => `everyweeb-glossary:${getSeriesKey()}:${settings.targetLang || "en"}`;
+
+  function loadGlossary() {
+    glossaryStorageKey = currentGlossaryKey();
+    chapterGlossary = {};
+    try {
+      const parsed = JSON.parse(sessionStorage.getItem(glossaryStorageKey) || "{}");
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (Object.keys(chapterGlossary).length >= GLOSSARY_MAX) break;
+          if (typeof k === "string" && typeof v === "string" && k && v) chapterGlossary[k] = v;
+        }
+      }
+    } catch {
+      chapterGlossary = {};
+    }
+  }
+
+  function resetGlossary() {
+    chapterGlossary = {};
+    try {
+      sessionStorage.removeItem(glossaryStorageKey || currentGlossaryKey());
+    } catch {
+      // Storage unavailable.
+    }
+  }
+
+  function syncGlossaryKey() {
+    if (glossaryStorageKey !== currentGlossaryKey()) loadGlossary();
+  }
+
+  function mergeGlossary(incoming) {
+    if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) return;
+    syncGlossaryKey();
+    let changed = false;
+    for (const [k, v] of Object.entries(incoming)) {
+      if (Object.keys(chapterGlossary).length >= GLOSSARY_MAX) break;
+      if (typeof k !== "string" || typeof v !== "string") continue;
+      const key = k.trim();
+      const val = v.trim();
+      if (!key || !val || key.length > 32 || val.length > 48) continue;
+      if (Object.prototype.hasOwnProperty.call(chapterGlossary, key) && chapterGlossary[key]) continue;
+      chapterGlossary[key] = val;
+      changed = true;
+    }
+    if (!changed) return;
+    try {
+      sessionStorage.setItem(glossaryStorageKey, JSON.stringify(chapterGlossary));
+    } catch {
+      // Storage unavailable.
+    }
+  }
 
   function t(key, subs = [], fallback = "") {
     const value = chrome.i18n?.getMessage?.(key, Array.isArray(subs) ? subs.map(String) : [String(subs)]);
@@ -65,7 +149,17 @@
     );
   }
 
-  const sourceOf = (img) => img.currentSrc || img.src;
+  const isCanvas = (el) => el instanceof HTMLCanvasElement;
+  const sourceOf = (el) => (isCanvas(el) ? "" : el.currentSrc || el.src);
+
+  // Some web readers paint (or unscramble) manga tiles onto a <canvas>.
+  const isMangaCanvas = (el) =>
+    el instanceof HTMLCanvasElement &&
+    !el.closest(LAYER_TAG) &&
+    el.width >= MIN_NATURAL_WIDTH &&
+    el.height >= MIN_NATURAL_HEIGHT &&
+    el.offsetWidth >= MIN_RENDERED_SIZE &&
+    el.offsetHeight >= MIN_RENDERED_SIZE;
 
   const isPreloadedMangaImage = (img) =>
     !img.classList.contains(OVERLAY_CLASS) &&
@@ -115,8 +209,10 @@
     isVisibleImage(img);
 
   function getMangaImages() {
-    return Array.from(document.images)
-      .filter(isMangaImage)
+    return [
+      ...Array.from(document.images).filter(isMangaImage),
+      ...Array.from(document.querySelectorAll("canvas")).filter(isMangaCanvas),
+    ]
       .map((img) => ({ img, top: Math.round(img.getBoundingClientRect().top) }))
       .sort((a, b) => a.top - b.top)
       .map((entry) => entry.img);
@@ -150,6 +246,10 @@
       near: isInViewport(img),
       requestId: null,
       cooldownUntil: 0,
+      isCanvas: isCanvas(img),
+      canvasSig: null,
+      canvasPendingSig: null,
+      canvasSettleTimer: null,
       contextOut: [],
       layer: null,
       overlay: null,
@@ -168,6 +268,7 @@
     record.listenerController = null;
     clearTimeout(record.hoverTimer);
     clearTimeout(record.flashTimer);
+    clearTimeout(record.canvasSettleTimer);
     releaseHost(record);
     removeLayer(record);
     records.delete(record.img);
@@ -175,23 +276,30 @@
   }
 
   function scan() {
-    const before = records.size;
+    const currentPath = chapterPathKey();
+    if (!lastChapterPath) lastChapterPath = currentPath;
+    if (currentPath !== lastChapterPath) {
+      lastChapterPath = currentPath;
+      urlRecords.clear();
+      bridgeChapter = { path: "", source: "none", urls: [], currentIndex: 0, fetchedAt: 0 };
+      if (pretranslateActive) stopPretranslate();
+      bumpGeneration();
+    }
     const cancelled = [];
-    let removed = 0;
     for (const record of Array.from(records.values())) {
       const { img } = record;
       const changed = sourceOf(img) !== record.src || img.getAttribute("src") !== record.srcAttribute;
       if (!img.isConnected || changed) {
         if (record.status === "pending") cancelled.push(record.requestId);
         untrack(record);
-        removed++;
-        if (img.isConnected) scanOnLoad(img);
+        if (img.isConnected && !record.isCanvas) scanOnLoad(img);
       }
     }
     if (cancelled.length) send({ type: "CANCEL_REQUESTS", requestIds: cancelled });
-    if (before > 0 && removed === before) bumpGeneration();
     Array.from(document.images).filter(isLoadingPage).forEach(scanOnLoad);
     getMangaImages().forEach(track);
+    checkCanvasSignatures();
+    refreshBridgeChapter(false);
     scheduleSync();
     pump();
   }
@@ -213,10 +321,14 @@
         removeLayer(record);
       }
     }
+    for (const [url, entry] of Array.from(urlRecords.entries())) {
+      if (entry.status === "pending") urlRecords.delete(url);
+    }
     send({ type: "CANCEL_STALE", frameGeneration: generation });
   }
 
   function pump() {
+    pretranslateStep();
     if (!autoEnabled) return;
     const pages = getMangaImages();
     const visible = [];
@@ -248,6 +360,7 @@
       if (img) request(track(img), "prefetch", pages);
     }
     if (index === pages.length - 1) prefetchHidden(pages[index], pages);
+    prefetchBridgeUpcoming();
   }
 
   function prefetchHidden(current, pages) {
@@ -284,6 +397,8 @@
   function request(record, priority, pages, { manual = false } = {}) {
     if (record.status === "done") return;
     if (record.status === "error" && !manual) return;
+    // A canvas is translated only after its tiles stop changing.
+    if (record.isCanvas && record.canvasSig === null && !(manual && settleCanvasNow(record))) return;
     if (manual) record.manual = true;
     if (record.status === "pending") {
       if (priority === "high" && record.priority !== "high") {
@@ -308,11 +423,27 @@
     const isStale = () => record.requestId !== requestId || sourceOf(record.img) !== record.src;
     const src = record.src;
     const isInline = /^(blob|data):/i.test(src);
+    syncGlossaryKey();
+    let inlineBase64 = null;
+    if (record.isCanvas) inlineBase64 = await readCanvasBytes(record);
+    else if (isInline) inlineBase64 = await readInPage(record.img, src);
+    if (record.isCanvas && !inlineBase64 && !isStale()) {
+      if (record.priority === "prefetch" && !record.manual) {
+        record.status = "idle";
+        record.requestId = null;
+        record.cooldownUntil = Date.now() + DROP_COOLDOWN_MS;
+        removeLayer(record);
+      } else {
+        fail(record, t("errCanvasReadFailed"));
+      }
+      return;
+    }
     const message = {
       type: "TRANSLATE_IMAGE",
+      glossary: { ...chapterGlossary },
       requestId,
-      imageUrl: isInline ? "" : src,
-      fallbackBase64: isInline ? await readInPage(record.img, src) : null,
+      imageUrl: isInline || record.isCanvas ? "" : src,
+      fallbackBase64: inlineBase64,
       language: settings.language,
       targetLang: settings.targetLang || "en",
       model: settings.model || "auto",
@@ -325,7 +456,7 @@
     message.priority = record.priority;
     let response = await send(message);
 
-    if (!isStale() && response?.code === "IMAGE_FETCH_FAILED" && !message.fallbackBase64) {
+    if (!isStale() && response?.code === "IMAGE_FETCH_FAILED" && !message.fallbackBase64 && !record.isCanvas) {
       const fallbackBase64 = await readInPage(record.img, src);
       if (fallbackBase64 && !isStale()) {
         response = await send({ ...message, imageUrl: "", fallbackBase64, priority: record.priority });
@@ -348,7 +479,178 @@
     pump();
   }
 
-  async function readInPage(img, src) {
+  // ---------- Canvas pages ----------
+
+  let signatureCanvas = null;
+  let signatureContext = null;
+
+  // Cheap fingerprint of what a canvas currently shows: "BLANK" while nothing is painted.
+  function sampleCanvasSignature(canvas) {
+    try {
+      if (!signatureContext) {
+        signatureCanvas = document.createElement("canvas");
+        signatureCanvas.width = signatureCanvas.height = SIGNATURE_SIZE;
+        signatureContext = signatureCanvas.getContext("2d", { willReadFrequently: true });
+      }
+      signatureContext.clearRect(0, 0, SIGNATURE_SIZE, SIGNATURE_SIZE);
+      signatureContext.drawImage(canvas, 0, 0, SIGNATURE_SIZE, SIGNATURE_SIZE);
+      const data = signatureContext.getImageData(0, 0, SIGNATURE_SIZE, SIGNATURE_SIZE).data;
+      let hash = 2166136261; // FNV-1a
+      let maxAlpha = 0;
+      const low = [255, 255, 255];
+      const high = [0, 0, 0];
+      for (let i = 0; i < data.length; i++) {
+        const value = data[i];
+        hash = Math.imul(hash ^ value, 16777619);
+        const channel = i & 3;
+        if (channel === 3) {
+          if (value > maxAlpha) maxAlpha = value;
+        } else {
+          if (value < low[channel]) low[channel] = value;
+          if (value > high[channel]) high[channel] = value;
+        }
+      }
+      if (maxAlpha < 8 || high.every((value, channel) => value - low[channel] <= BLANK_RANGE)) return "BLANK";
+      return `${(hash >>> 0).toString(16)}:${canvas.width}x${canvas.height}`;
+    } catch (error) {
+      // Drawing a cross-origin canvas taints the scratch canvas for good, so start a new one.
+      signatureCanvas = signatureContext = null;
+      if (error?.name === "SecurityError") return `TAINTED:${canvas.width}x${canvas.height}:${location.href}`;
+      return "BLANK";
+    }
+  }
+
+  function resetCanvasRecord(record) {
+    if (record.status === "pending" && record.requestId) {
+      send({ type: "CANCEL_REQUESTS", requestIds: [record.requestId] });
+    }
+    record.requestId = null;
+    record.status = "idle";
+    record.priority = null;
+    record.manual = false;
+    record.contextOut = [];
+    record.cooldownUntil = 0;
+    record.canvasSig = null;
+    removeLayer(record);
+  }
+
+  function checkCanvasRecord(record) {
+    const sig = sampleCanvasSignature(record.img);
+    if (sig === record.canvasSig) return;
+    if (sig === record.canvasPendingSig && record.canvasSettleTimer) return;
+    if (record.canvasSig !== null) resetCanvasRecord(record);
+    clearTimeout(record.canvasSettleTimer);
+    record.canvasSettleTimer = null;
+    record.canvasPendingSig = sig === "BLANK" ? null : sig;
+    if (sig !== "BLANK") record.canvasSettleTimer = setTimeout(() => settleCanvas(record), CANVAS_SETTLE_MS);
+  }
+
+  function settleCanvas(record) {
+    record.canvasSettleTimer = null;
+    if (records.get(record.img) !== record) return;
+    const sig = sampleCanvasSignature(record.img);
+    if (sig === "BLANK") {
+      record.canvasPendingSig = null;
+      return;
+    }
+    if (sig !== record.canvasPendingSig) {
+      record.canvasPendingSig = sig;
+      record.canvasSettleTimer = setTimeout(() => settleCanvas(record), CANVAS_SETTLE_MS);
+      return;
+    }
+    record.canvasSig = sig;
+    pump();
+  }
+
+  function settleCanvasNow(record) {
+    const sig = sampleCanvasSignature(record.img);
+    if (sig === "BLANK") return false;
+    clearTimeout(record.canvasSettleTimer);
+    record.canvasSettleTimer = null;
+    record.canvasSig = record.canvasPendingSig = sig;
+    return true;
+  }
+
+  function checkCanvasSignatures() {
+    for (const record of Array.from(records.values())) {
+      const canvas = record.img;
+      if (record.isCanvas && canvas.isConnected && isInViewport(canvas) && isVisibleImage(canvas)) {
+        checkCanvasRecord(record);
+      }
+    }
+  }
+
+  function scheduleCanvasCheck() {
+    if (canvasTurnTimer || !document.querySelector("canvas")) return;
+    canvasTurnTimer = setTimeout(() => {
+      canvasTurnTimer = null;
+      scan();
+    }, CANVAS_TURN_CHECK_MS);
+  }
+
+  function encodeCanvas(canvas) {
+    const webp = canvas.toDataURL("image/webp", 0.92);
+    if (/^data:image\/webp;base64,/.test(webp)) return webp;
+    const png = canvas.toDataURL("image/png");
+    return /^data:image\/png;base64,/.test(png) ? png : null;
+  }
+
+  async function readCanvasBytes(record) {
+    try {
+      return encodeCanvas(record.img);
+    } catch (error) {
+      if (error?.name !== "SecurityError") return null;
+      return captureCanvasRegion(record);
+    }
+  }
+
+  async function captureCanvasRegion(record) {
+    const canvas = record.img;
+    const margin = 2;
+    const fits = (rect) =>
+      rect.width >= 1 &&
+      rect.height >= 1 &&
+      rect.left >= -margin &&
+      rect.top >= -margin &&
+      rect.right <= innerWidth + margin &&
+      rect.bottom <= innerHeight + margin;
+    if (document.hidden || !canvas.isConnected || !fits(canvas.getBoundingClientRect())) return null;
+
+    const { layer } = record;
+    layer?.style.setProperty("visibility", "hidden", "important");
+    let response;
+    try {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      response = await send({ type: "CAPTURE_CANVAS_REGION" });
+    } finally {
+      layer?.style.removeProperty("visibility");
+    }
+    if (!response?.ok || !/^data:image\/png;base64,/.test(response.dataUrl || "")) return null;
+
+    try {
+      const rect = canvas.getBoundingClientRect();
+      if (!fits(rect)) return null;
+      const shot = new Image();
+      shot.src = response.dataUrl;
+      await shot.decode();
+      const ratio = window.devicePixelRatio || 1;
+      const sx = Math.max(0, Math.round(rect.left * ratio));
+      const sy = Math.max(0, Math.round(rect.top * ratio));
+      const sw = Math.min(shot.naturalWidth - sx, Math.round(rect.width * ratio));
+      const sh = Math.min(shot.naturalHeight - sy, Math.round(rect.height * ratio));
+      if (sw <= 0 || sh <= 0) return null;
+      const out = document.createElement("canvas");
+      out.width = sw;
+      out.height = sh;
+      out.getContext("2d").drawImage(shot, sx, sy, sw, sh, 0, 0, sw, sh);
+      return encodeCanvas(out);
+    } catch {
+      return null;
+    }
+  }
+
+  async function readUrlInPage(src) {
+    if (!src) return null;
     if (src.startsWith("data:")) return src;
     try {
       const response = await fetch(src, { cache: "force-cache" });
@@ -362,15 +664,21 @@
         reader.readAsDataURL(blob);
       });
     } catch {
-      try {
-        const canvas = document.createElement("canvas");
-        canvas.width = img.naturalWidth;
-        canvas.height = img.naturalHeight;
-        canvas.getContext("2d").drawImage(img, 0, 0);
-        return canvas.toDataURL("image/png");
-      } catch {
-        return null;
-      }
+      return null;
+    }
+  }
+
+  async function readInPage(img, src) {
+    const direct = await readUrlInPage(src);
+    if (direct) return direct;
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      canvas.getContext("2d").drawImage(img, 0, 0);
+      return canvas.toDataURL("image/png");
+    } catch {
+      return null;
     }
   }
 
@@ -386,6 +694,7 @@
       return;
     }
     const mime = IMAGE_MIMES.has(result.image_mime) ? result.image_mime : "image/webp";
+    mergeGlossary(result.glossary_out);
     ensureLayer(record);
     const { overlay } = record;
     overlay.src = isDataUrl ? encoded : `data:${mime};base64,${encoded}`;
@@ -608,6 +917,369 @@
     });
   }
 
+  // ---------- Chapter pre-translate & URL discovery ----------
+
+  const chapterPathKey = () => location.origin + location.pathname.replace(/\/page\/\d+\/?$/i, "").replace(/\/+$/, "");
+
+  function normalizeHttpUrl(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (!trimmed || /^data:image\/svg/i.test(trimmed) || /^javascript:/i.test(trimmed)) return "";
+    try {
+      const url = new URL(trimmed, location.href);
+      return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function queryBridgeChapterUrls() {
+    return new Promise((resolve) => {
+      const requestId = `everyweeb-bridge-${++bridgeSeq}`;
+      let done = false;
+      const finish = (data) => {
+        if (done) return;
+        done = true;
+        window.removeEventListener("message", onMessage);
+        clearTimeout(timer);
+        resolve(data);
+      };
+      const onMessage = (event) => {
+        if (event.source !== window || !event.data || event.data.type !== BRIDGE_RES_TYPE) return;
+        if (event.data.requestId !== requestId) return;
+        finish({
+          source: typeof event.data.source === "string" ? event.data.source : "none",
+          urls: Array.isArray(event.data.urls) ? event.data.urls.map(normalizeHttpUrl).filter(Boolean) : [],
+          currentIndex: Number.isInteger(event.data.currentIndex) ? event.data.currentIndex : 0,
+        });
+      };
+      const timer = setTimeout(() => finish({ source: "none", urls: [], currentIndex: 0 }), BRIDGE_TIMEOUT_MS);
+      window.addEventListener("message", onMessage);
+      window.postMessage({ type: BRIDGE_REQ_TYPE, requestId }, "*");
+    });
+  }
+
+  let bridgePending = null;
+  function refreshBridgeChapter(force = false) {
+    const path = chapterPathKey();
+    const fresh = bridgeChapter.path === path && bridgeChapter.urls.length > 0 && Date.now() - bridgeChapter.fetchedAt < 3000;
+    if (!force && fresh) return Promise.resolve(bridgeChapter);
+    if (bridgePending && !force) return bridgePending;
+    bridgePending = queryBridgeChapterUrls().then((data) => {
+      bridgePending = null;
+      if (data.urls.length) {
+        const hadUrls = bridgeChapter.path === path && bridgeChapter.urls.length > 0;
+        bridgeChapter = {
+          path,
+          source: data.source,
+          urls: data.urls,
+          currentIndex: Math.max(0, Math.min(data.urls.length - 1, data.currentIndex || 0)),
+          fetchedAt: Date.now(),
+        };
+        if (!hadUrls) pump();
+      } else if (bridgeChapter.path !== path) {
+        bridgeChapter = { path, source: "none", urls: [], currentIndex: 0, fetchedAt: Date.now() };
+      }
+      return bridgeChapter;
+    });
+    return bridgePending;
+  }
+
+  function currentBridgeIndex() {
+    if (!bridgeChapter.urls.length) return 0;
+    for (const img of getMangaImages()) {
+      const src = normalizeHttpUrl(sourceOf(img));
+      const idx = src ? bridgeChapter.urls.indexOf(src) : -1;
+      if (idx >= 0) return idx;
+    }
+    const hashPage = parseInt(String(location.hash || "").replace(/^#/, ""), 10);
+    if (Number.isFinite(hashPage) && hashPage >= 1 && hashPage <= bridgeChapter.urls.length) {
+      return hashPage - 1;
+    }
+    return bridgeChapter.currentIndex || 0;
+  }
+
+  function isUrlDone(url) {
+    if (urlRecords.get(url)?.status === "done") return true;
+    for (const record of records.values()) {
+      if (record.status === "done" && normalizeHttpUrl(record.src) === url) return true;
+    }
+    return false;
+  }
+
+  function isUrlPending(url) {
+    if (urlRecords.get(url)?.status === "pending") return true;
+    for (const record of records.values()) {
+      if (record.status === "pending" && normalizeHttpUrl(record.src) === url) return true;
+    }
+    return false;
+  }
+
+  function countPrefetchInFlight() {
+    let count = 0;
+    for (const record of records.values()) {
+      if (record.status === "pending" && record.priority === "prefetch") count++;
+    }
+    for (const entry of urlRecords.values()) {
+      if (entry.status === "pending") count++;
+    }
+    return count;
+  }
+
+  function findDomImageForUrl(url) {
+    for (const img of document.images) {
+      if (!img.classList.contains(OVERLAY_CLASS) && normalizeHttpUrl(sourceOf(img)) === url && isPreloadedMangaImage(img)) {
+        return img;
+      }
+    }
+    return null;
+  }
+
+  function collectUrlContext(url, orderedUrls) {
+    const idx = orderedUrls.indexOf(url);
+    if (idx <= 0) return [];
+    const context = [];
+    for (let i = idx - 1; i >= 0 && context.length < CONTEXT_LIMIT; i--) {
+      const prevUrl = orderedUrls[i];
+      const urec = urlRecords.get(prevUrl);
+      if (urec?.status === "done" && urec.contextOut?.length) {
+        context.unshift(...urec.contextOut);
+        continue;
+      }
+      for (const rec of records.values()) {
+        if (rec.status === "done" && normalizeHttpUrl(rec.src) === prevUrl && rec.contextOut?.length) {
+          context.unshift(...rec.contextOut);
+          break;
+        }
+      }
+    }
+    return context.slice(-CONTEXT_LIMIT);
+  }
+
+  async function precacheUrl(url, orderedUrls) {
+    if (!url || isUrlDone(url) || isUrlPending(url)) return;
+    const existing = urlRecords.get(url);
+    if (existing && existing.status === "error" && Date.now() < existing.cooldownUntil) return;
+    const domImg = findDomImageForUrl(url);
+    if (domImg) {
+      request(track(domImg), "prefetch", getMangaImages());
+      return;
+    }
+    const requestId = `${generation}-${++requestSequence}`;
+    const entry = { status: "pending", requestId, cooldownUntil: 0, contextOut: [] };
+    urlRecords.set(url, entry);
+    syncGlossaryKey();
+    const message = {
+      type: "TRANSLATE_IMAGE",
+      glossary: { ...chapterGlossary },
+      requestId,
+      imageUrl: url,
+      fallbackBase64: null,
+      language: settings.language,
+      targetLang: settings.targetLang || "en",
+      model: settings.model || "auto",
+      sfxMode: settings.sfxMode || "replace",
+      priority: "prefetch",
+      precacheOnly: true,
+      context: collectUrlContext(url, orderedUrls),
+      frameGeneration: generation,
+    };
+    let response = await send(message);
+    if (urlRecords.get(url)?.requestId === requestId && response?.code === "IMAGE_FETCH_FAILED") {
+      const fallbackBase64 = await readUrlInPage(url);
+      if (fallbackBase64 && urlRecords.get(url)?.requestId === requestId) {
+        response = await send({ ...message, imageUrl: "", fallbackBase64 });
+      }
+    }
+    if (urlRecords.get(url)?.requestId !== requestId) return;
+    if (response?.dropped) {
+      urlRecords.delete(url);
+      if (pretranslateActive) setTimeout(() => pretranslateStep(), 400);
+      return;
+    }
+    if (!response?.ok) {
+      entry.status = "error";
+      entry.cooldownUntil = Date.now() + 8000;
+    } else {
+      entry.status = "done";
+      entry.contextOut = Array.isArray(response.result?.context_out) ? response.result.context_out.slice(-CONTEXT_LIMIT) : [];
+      mergeGlossary(response.result?.glossary_out);
+    }
+    pump();
+  }
+
+  // Sliding lookahead for single-page JS gallery readers that only mount 1-2 <img> elements.
+  function prefetchBridgeUpcoming() {
+    if (!autoEnabled || pretranslateActive || bridgeChapter.urls.length <= 1) return;
+    const start = currentBridgeIndex();
+    const maxStep = Math.min(bridgeChapter.urls.length - 1, start + PREFETCH_COUNT);
+    for (let i = start + 1; i <= maxStep; i++) {
+      const url = bridgeChapter.urls[i];
+      if (!isUrlDone(url) && !isUrlPending(url)) {
+        precacheUrl(url, bridgeChapter.urls);
+      }
+    }
+  }
+
+  // Collects unloaded lazy <img> URLs on long-strip scroll sites (loading="lazy" / data-src / data-original).
+  function collectLazyImageUrls() {
+    const out = [];
+    const seen = new Set();
+    const skipPattern = /(?:^|[/._-])(logo|icon|avatar|emoji|badge|spinner|loading|banner|ad|thumb)(?:[/._-]|$)/i;
+    for (const img of document.images) {
+      if (img.classList.contains(OVERLAY_CLASS) || img.closest(LAYER_TAG)) continue;
+      if (img.complete && img.naturalWidth > 0 && (img.naturalWidth < MIN_NATURAL_WIDTH || img.naturalHeight < MIN_NATURAL_HEIGHT)) {
+        continue;
+      }
+      if (img.offsetWidth > 0 && img.offsetWidth < 180 && img.offsetHeight > 0 && img.offsetHeight < 180) {
+        continue;
+      }
+      const candidates = [
+        img.currentSrc,
+        img.getAttribute("data-original"),
+        img.getAttribute("data-src"),
+        img.getAttribute("data-lazy-src"),
+        img.getAttribute("data-url"),
+        img.getAttribute("src"),
+      ];
+      let chosen = "";
+      for (const raw of candidates) {
+        const abs = normalizeHttpUrl(raw);
+        if (!abs) continue;
+        if (!img.complete && skipPattern.test(new URL(abs).pathname)) continue;
+        chosen = abs;
+        break;
+      }
+      if (chosen && !seen.has(chosen)) {
+        seen.add(chosen);
+        out.push(chosen);
+      }
+    }
+    return out;
+  }
+
+  function getPretranslateTargets() {
+    const pages = getMangaImages().filter((el) => !isCanvas(el));
+    const first = Math.max(0, pages.findIndex((img) => img.getBoundingClientRect().bottom > 0));
+    const ordered = pages.slice(first).concat(pages.slice(0, first));
+    const sequence = getPrefetchSequence();
+    const anchor = Math.max(0, sequence.indexOf(ordered[0]));
+    const known = new Set(pages);
+    const seen = new Set(pages.map(sourceOf));
+    const hidden = [];
+    for (const img of sequence.slice(anchor).concat(sequence.slice(0, anchor))) {
+      const src = sourceOf(img);
+      if (known.has(img) || seen.has(src)) continue;
+      if (img.offsetWidth && img.offsetHeight && isVisibleImage(img) && !isMangaImage(img)) continue;
+      seen.add(src);
+      hidden.push(img);
+    }
+    return ordered.concat(hidden);
+  }
+
+  function buildPretranslateUrlQueue() {
+    const seen = new Set();
+    const ordered = [];
+    const pushUrl = (raw) => {
+      const abs = normalizeHttpUrl(raw);
+      if (abs && !seen.has(abs)) {
+        seen.add(abs);
+        ordered.push(abs);
+      }
+    };
+    if (bridgeChapter.path === chapterPathKey() && bridgeChapter.urls.length > 0) {
+      const idx = currentBridgeIndex();
+      for (const url of bridgeChapter.urls.slice(idx).concat(bridgeChapter.urls.slice(0, idx))) {
+        pushUrl(url);
+      }
+    }
+    for (const img of getPretranslateTargets()) pushUrl(sourceOf(img));
+    for (const url of collectLazyImageUrls()) pushUrl(url);
+    return ordered;
+  }
+
+  function pretranslateProgress() {
+    const queue = pretranslateQueue.length ? pretranslateQueue : buildPretranslateUrlQueue();
+    let done = 0;
+    let pending = 0;
+    let errors = 0;
+    let waiting = 0;
+    for (const url of queue) {
+      if (isUrlDone(url)) {
+        done++;
+      } else if (isUrlPending(url)) {
+        pending++;
+        waiting++;
+      } else if (urlRecords.get(url)?.status === "error") {
+        errors++;
+      } else {
+        waiting++;
+      }
+    }
+    return { total: queue.length, done, pending, errors, waiting };
+  }
+
+  function stopPretranslate() {
+    pretranslateActive = false;
+    pretranslatePath = "";
+  }
+
+  function pretranslateStep() {
+    if (!pretranslateActive) return;
+    if (chapterPathKey() !== pretranslatePath) {
+      stopPretranslate();
+      return;
+    }
+    if (!pretranslateQueue.length) pretranslateQueue = buildPretranslateUrlQueue();
+    let inFlight = countPrefetchInFlight();
+    let hasRemaining = false;
+    for (const url of pretranslateQueue) {
+      if (isUrlDone(url)) continue;
+      const urec = urlRecords.get(url);
+      if (urec?.status === "error") continue;
+      hasRemaining = true;
+      if (isUrlPending(url)) continue;
+      if (inFlight >= PRETRANSLATE_INFLIGHT) break;
+      precacheUrl(url, pretranslateQueue);
+      inFlight++;
+    }
+    if (!hasRemaining && inFlight === 0) {
+      stopPretranslate();
+    }
+  }
+
+  async function startPretranslate() {
+    scan();
+    await refreshBridgeChapter(true);
+    for (const [url, entry] of Array.from(urlRecords.entries())) {
+      if (entry.status === "error") urlRecords.delete(url);
+    }
+    pretranslateQueue = buildPretranslateUrlQueue();
+    const progress = pretranslateProgress();
+    const isDynamicViewer = Boolean(document.querySelector("canvas")) && pretranslateQueue.length === 0;
+    if (!progress.waiting) {
+      stopPretranslate();
+      return {
+        started: false,
+        reason: isDynamicViewer ? "dynamic_viewer" : "all_done",
+        total: progress.total,
+        done: progress.done,
+        remaining: 0,
+      };
+    }
+    pretranslateActive = true;
+    pretranslatePath = chapterPathKey();
+    pretranslateStep();
+    const after = pretranslateProgress();
+    return {
+      started: pretranslateActive,
+      reason: "started",
+      total: after.total,
+      done: after.done,
+      remaining: after.waiting,
+    };
+  }
+
   function setShowOriginal(value) {
     showOriginal = value;
     for (const record of records.values()) {
@@ -627,6 +1299,7 @@
       }
       scan();
     } else {
+      stopPretranslate();
       bumpGeneration();
     }
   }
@@ -649,14 +1322,26 @@
   function getPageStats() {
     const pages = getMangaImages();
     const count = (status) => pages.filter((img) => records.get(img)?.status === status).length;
+    const progress = pretranslateProgress();
+    const bridgeCount = bridgeChapter.path === chapterPathKey() ? bridgeChapter.urls.length : 0;
+    const chapterTotal = Math.max(pages.length, bridgeCount, pretranslateActive ? progress.total : 0);
+    const chapterTranslated = Math.max(count("done"), progress.done);
+    const pendingTotal =
+      count("pending") + Array.from(urlRecords.values()).filter((entry) => entry.status === "pending").length;
     return {
       host,
       detected: pages.length,
+      chapterTotal,
+      chapterTranslated,
       translated: count("done"),
-      pending: count("pending"),
+      pending: pendingTotal,
       errors: count("error"),
       autoEnabled,
       showOriginal,
+      pretranslateActive,
+      pretranslateTotal: progress.total,
+      pretranslateDone: progress.done,
+      pretranslateRemaining: pretranslateActive ? progress.waiting : 0,
     };
   }
 
@@ -670,8 +1355,20 @@
         sendResponse({ ok: true, requested, stats: getPageStats() });
         return false;
       }
+      case "PRETRANSLATE_CHAPTER": {
+        startPretranslate()
+          .then((info) => sendResponse({ ok: true, ...info, stats: getPageStats() }))
+          .catch(() => sendResponse({ ok: false, error: t("errPretranslateStart") }));
+        return true;
+      }
+      case "STOP_PRETRANSLATE":
+        stopPretranslate();
+        break;
       case "TOGGLE_ORIGINAL":
         setShowOriginal(!showOriginal);
+        break;
+      case "CLEAR_GLOSSARY":
+        resetGlossary();
         break;
       case "GET_PAGE_STATS":
         break;
@@ -687,7 +1384,12 @@
     for (const [key, change] of Object.entries(changes)) {
       if (key in settings) settings[key] = change.newValue;
     }
+    if (changes.targetLang) {
+      resetGlossary();
+      loadGlossary();
+    }
     if (changes.language || changes.targetLang || changes.model || changes.sfxMode || changes.serverUrl) {
+      urlRecords.clear();
       bumpGeneration();
       Array.from(records.values()).forEach(untrack);
       scan();
@@ -722,21 +1424,28 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["src", "srcset", "data-src", "data-original", "class", "style", "hidden"],
+      attributeFilter: ["src", "srcset", "data-src", "data-original", "class", "style", "hidden", "width", "height"],
     });
 
     window.addEventListener("popstate", scheduleScan);
     window.addEventListener("hashchange", scheduleScan);
     let lastHref = location.href;
     setInterval(() => {
-      if (!autoEnabled || document.hidden) return;
+      // Keep chapter pre-translation advancing even when the user switches to another tab.
+      pretranslateStep();
+      if (document.hidden) return;
+      checkCanvasSignatures(); // Also drops stale overlays when auto mode is off.
+      if (!autoEnabled) return;
       if (location.href !== lastHref) {
         lastHref = location.href;
+        syncGlossaryKey();
         scan();
       } else if (
-        getMangaImages().some(
-          (img) => isInViewport(img) && isVisibleImage(img) && (!records.has(img) || records.get(img).status === "idle")
-        )
+        getMangaImages().some((img) => {
+          if (!isInViewport(img) || !isVisibleImage(img)) return false;
+          const record = records.get(img);
+          return !record || (record.status === "idle" && (!record.isCanvas || record.canvasSig !== null));
+        })
       ) {
         scan();
       }
@@ -762,6 +1471,14 @@
     };
     document.addEventListener("transitionend", onEffectEnd, true);
     document.addEventListener("animationend", onEffectEnd, true);
+    document.addEventListener("click", scheduleCanvasCheck, { capture: true, passive: true });
+    window.addEventListener(
+      "keydown",
+      (event) => {
+        if (!event.altKey && !event.ctrlKey && !event.metaKey && PAGE_TURN_KEYS.has(event.code)) scheduleCanvasCheck();
+      },
+      { capture: true, passive: true }
+    );
     window.addEventListener("pagehide", () => bumpGeneration());
     window.addEventListener("pageshow", (event) => {
       if (event.persisted) scan();
@@ -771,6 +1488,7 @@
   chrome.storage.local.get(settings).then((stored) => {
     settings = { ...settings, ...stored };
     autoEnabled = Boolean(settings.autoEnabledByHost?.[host]);
+    loadGlossary();
     startObserving();
     scan();
   });
