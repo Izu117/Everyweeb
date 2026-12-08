@@ -442,10 +442,18 @@ class ServerAndLlamaTests(unittest.IsolatedAsyncioTestCase):
         )
         app = server.create_app(engine=fake_engine, default_model="auto", preload_models=False)
         async with TestClient(TestServer(app)) as client:
+            dash = await client.get("/")
+            self.assertEqual(dash.status, 200)
+            self.assertIn("text/html", dash.headers.get("Content-Type", ""))
+            dash_html = await dash.text()
+            self.assertIn("Everyweeb", dash_html)
+            self.assertIn("/v1/translate-page", dash_html)
+
             health = await client.get("/health")
             self.assertEqual(health.status, 200)
             body = await health.json()
             self.assertTrue(body["ready"])
+            self.assertEqual(body["version"], server.__version__)
             self.assertEqual(body["profile"], "mid_6gb")
             self.assertEqual(body["backend"], "cuda-12.4")
             self.assertEqual(body["default_model"], "qwen3_4b")

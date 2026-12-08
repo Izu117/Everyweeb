@@ -21,6 +21,9 @@
 
 ## Tính năng chính
 
+- **Cài 1-Click KHÔNG CẦN tự cài Python + Chạy ngầm khay hệ thống (`EveryweebTray.exe`)**:
+  - `Install.bat` tự tải bản `uv` portable có kiểm **SHA-256** và tạo môi trường riêng bên trong thư mục app — người dùng không cần đụng tới Python.
+  - Nhấp đúp **`EveryweebTray.exe`** (~27 KB, không cửa sổ CMD đen, tự dọn sạch tiến trình khi thoát) và dùng **Web Dashboard + Bàn thử kéo-thả Before/After** tích hợp sẵn tại `http://127.0.0.1:8765/`.
 - **100% Cục bộ & Miễn phí mãi mãi**: Toàn bộ nhận diện bóng thoại, OCR, xóa chữ và dịch bằng LLM chạy hoàn toàn trên `127.0.0.1`, không tải ảnh lên máy chủ ngoài, không tốn tiền API.
 - **8 Ngôn ngữ đích tích hợp sẵn**: Dịch manga Nhật (`JA`) và Trung (`ZH`) sang **Tiếng Anh (`en`)**, **Tiếng Việt (`vi`)**, **Tây Ban Nha (`es`)**, **Bồ Đào Nha (`pt-BR`)**, **Indonesia (`id`)**, **Pháp (`fr`)**, **Đức (`de`)** và **Nga (`ru`)**.
 - **Dùng `llama-server` tích hợp HOẶC nối thẳng Ollama / LM Studio sẵn có**: Có sẵn Ollama (`http://127.0.0.1:11434/v1`) hoặc LM Studio (`http://127.0.0.1:1234/v1`)? Chọn ngay trong popup extension (khóa chặt loopback cục bộ, khỏi tải trùng thêm 5 GB GGUF).
@@ -37,8 +40,8 @@
 
 ## Cài đặt nhanh 1-Click (Windows)
 
-1. Yêu cầu: Windows 10/11 64-bit, GPU NVIDIA (nên dùng driver mới; driver cũ tự chuyển Vulkan), và [uv](https://docs.astral.sh/uv/) (khuyên dùng) hoặc Python 3.11+.
-2. Tải **`Everyweeb-v1.2.0-Windows.zip`** tại mục [Releases (Bản phát hành mới nhất)](https://github.com/Izu117/Everyweeb/releases/latest), giải nén ra một thư mục bất kỳ (ví dụ `C:\Everyweeb`), rồi nhấp đúp **`Install.bat`** hoặc chạy PowerShell:
+1. Yêu cầu: Windows 10/11 64-bit và GPU NVIDIA (driver cũ tự chuyển Vulkan) — **KHÔNG cần cài sẵn Python hay `uv`**, bộ cài tự tải bản portable sạch có kiểm SHA-256.
+2. Tải **`Everyweeb-v1.3.0-Windows.zip`** tại mục [Releases (Bản phát hành mới nhất)](https://github.com/Izu117/Everyweeb/releases/latest), giải nén ra một thư mục bất kỳ (ví dụ `C:\Everyweeb`), rồi nhấp đúp **`Install.bat`** hoặc chạy PowerShell:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
@@ -46,10 +49,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
 
 Script sẽ tự kiểm tra GPU, cài đúng PyTorch, tải `llama.cpp` (`cuda-12.4`, `cuda-13.5` hoặc `vulkan`), tải bộ font Google Fonts (OFL) và tải model Vision + LLM phù hợp VRAM có kiểm tra **SHA-256**.
 
-### Dùng trên trình duyệt
-1. Chạy **`Start-Live-Server.bat`**.
+### Dùng trên trình duyệt (Không cửa sổ CMD đen)
+1. Nhấp đúp **`EveryweebTray.exe`** *(hoặc `Start-Live-Server.bat`)* → app chạy gọn dưới khay hệ thống và mở **Web Dashboard** tại `http://127.0.0.1:8765/` (có thể kéo-thả 1 ảnh truyện thử dịch & kéo thanh trượt so sánh ngay).
 2. Mở `chrome://extensions` (hoặc `edge://extensions`, `brave://extensions`) → bật **Developer mode** → chọn **Load unpacked** → trỏ tới thư mục `extension/`.
-3. Mở trang truyện, bấm biểu tượng **Everyweeb**, bật **Tự động dịch trang này** (hoặc bấm **Dịch trang đang xem**). Bấm **`Alt+V`** để ẩn/hiện bản dịch.
+3. Mở trang truyện, bấm biểu tượng **Everyweeb**, bật **Tự động dịch trang này** (hoặc bấm **Dịch trang đang xem**). Bấm **`Alt+V`** để ẩn/hiện bản dịch, hoặc giữ **`Shift`** để soi nguyên văn Nhật/Trung.
 
 ### Dịch cả thư mục truyện (CLI)
 ```powershell

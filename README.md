@@ -51,6 +51,9 @@ Real end-to-end timings measured locally on 1200×1660 full-color Japanese comic
 
 ## Highlights
 
+- **Zero-Python Install & Native Windows System Tray (`EveryweebTray.exe`)**:
+  - `Install.bat` automatically downloads a SHA-256 verified portable `uv` runtime and isolated Python 3.11 inside the project folder — **you never need to install Python yourself**.
+  - Launch **`EveryweebTray.exe`** (~27 KB native Windows Tray app with Job Object process cleanup) — runs silently in the system tray with **no black console window**, live VRAM status, log viewer, and 1-click access to the built-in **Web Dashboard & Drag-and-Drop Before/After Playground** at `http://127.0.0.1:8765/`.
 - **100% Local & Private**: Every OCR, inpainting, and LLM step runs strictly on `127.0.0.1` (loopback-only). Zero image uploads, zero telemetry, zero API keys.
 - **8 Target Languages Out of the Box**: Translate Japanese (`JA`) and Chinese (`ZH`) manga into **English (`en`)**, **Vietnamese (`vi`)**, **Spanish (`es`)**, **Brazilian Portuguese (`pt-BR`)**, **Indonesian (`id`)**, **French (`fr`)**, **German (`de`)**, or **Russian (`ru`)** with script-matched SIL OFL lettering.
 - **Built-in `llama-server` OR Connect Your Ollama / LM Studio**: Already running Ollama (`http://127.0.0.1:11434/v1`) or LM Studio (`http://127.0.0.1:1234/v1`)? Point Everyweeb to it right from the extension popup (or `--llm-url`) — strictly loopback-only, zero duplicate 5 GB model downloads.
@@ -85,10 +88,10 @@ Real end-to-end timings measured locally on 1200×1660 full-color Japanese comic
 ### Prerequisites
 - Windows 10/11 (64-bit)
 - NVIDIA GPU with recent drivers (recommended R528+ for CUDA 12.4; older drivers fall back to Vulkan automatically)
-- [uv](https://docs.astral.sh/uv/) (recommended, auto-installs portable Python 3.11) **or** Python 3.11+ on `PATH`
+- **No manual Python or `uv` install required** — `Install.bat` automatically downloads a SHA-256 verified portable `uv` and isolated runtime into the app folder.
 
 ### 1. Download & Install
-1. Download **`Everyweeb-v1.2.0-Windows.zip`** from the [Latest Release](https://github.com/Izu117/Everyweeb/releases/latest) *(or clone this repo)* and extract it to a folder (e.g., `C:\Everyweeb`).
+1. Download **`Everyweeb-v1.3.0-Windows.zip`** from the [Latest Release](https://github.com/Izu117/Everyweeb/releases/latest) *(or clone this repo)* and extract it to a folder (e.g., `C:\Everyweeb`).
 2. Double-click **`Install.bat`**, or run in PowerShell:
 
 ```powershell
@@ -109,11 +112,11 @@ Optional flags:
 
 All downloaded Hugging Face models and `llama.cpp` archives are **SHA-256 verified** before activation.
 
-### 2. Start the Live Browser Reader
-1. Double-click **`Start-Live-Server.bat`** (starts `http://127.0.0.1:8765`).
+### 2. Start the System Tray App & Live Browser Reader
+1. Double-click **`EveryweebTray.exe`** *(or `Start-Live-Server.bat`)* — Everyweeb runs quietly in your Windows System Tray (zero console window) and opens the built-in **Web Dashboard & Drag-and-Drop Playground** at `http://127.0.0.1:8765/`.
 2. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`), enable **Developer mode**, click **Load unpacked**, and select the `extension/` folder.
 3. Open a manga chapter tab, click the **Everyweeb** icon, verify the green connection dot, and turn on **Auto-translate this site** (or click **Translate visible pages**).
-4. Press **`Alt+V`** anytime to toggle between original and translated pages.
+4. Press **`Alt+V`** anytime to toggle between original and translated pages, or hold **`Shift`** to inspect & copy raw Japanese/Chinese text per bubble.
 
 ### 3. Translate a Local Chapter Folder (CLI)
 ```powershell

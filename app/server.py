@@ -40,6 +40,7 @@ import httpx
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
+from app import __version__
 from app.assets import sha256_file
 from app.hardware import resolve_runtime_profile
 from app.lettering import typeset_vi as typeset
@@ -1886,6 +1887,7 @@ class LiveService:
         return web.json_response(
             {
                 "status": "ok",
+                "version": __version__,
                 "ready": self.ready,
                 "language": language,
                 "model": active_model,
@@ -1901,6 +1903,17 @@ class LiveService:
                 "vram_total_mb": total,
                 "cache_entries": len(self.cache),
             }
+        )
+
+    async def dashboard(self, request):
+        html_path = Path(__file__).resolve().parent / "dashboard.html"
+        if not html_path.is_file():
+            return web.json_response({"error": "Dashboard asset missing"}, status=404)
+        return web.Response(
+            text=html_path.read_text(encoding="utf-8"),
+            content_type="text/html",
+            charset="utf-8",
+            headers={"Cache-Control": "no-store"},
         )
 
     async def external_models(self, request):
@@ -2063,6 +2076,7 @@ def create_app(
     app = web.Application(client_max_size=MAX_BODY, middlewares=[cors])
     app[SERVICE_KEY] = service
     app.cleanup_ctx.append(service.lifecycle)
+    app.router.add_get("/", service.dashboard)
     app.router.add_get("/health", service.health)
     app.router.add_get("/v1/external-models", service.external_models)
     app.router.add_post("/v1/cache/clear", service.clear_cache)

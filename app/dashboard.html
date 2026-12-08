@@ -1,0 +1,934 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Everyweeb — Local Manga Studio</title>
+<style>
+  :root {
+    --paper: #f6f7f9;
+    --ink: #0b1117;
+    --ink-soft: #334155;
+    --muted: #64748b;
+    --rule: rgba(11, 17, 23, 0.13);
+    --rule-strong: #0b1117;
+    --cyan: #0284c7;
+    --cyan-bright: #38bdf8;
+    --good: #15803d;
+    --good-bg: rgba(21, 128, 61, 0.1);
+    --warn: #b45309;
+    --warn-bg: rgba(180, 83, 9, 0.1);
+    --bad: #b91c1c;
+    --bad-bg: rgba(185, 28, 28, 0.1);
+    --stage: #0d1620;
+    --stage-text: #f1f5f9;
+    --mono: ui-monospace, "Cascadia Code", "Consolas", monospace;
+    --sans: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  ::selection { background: rgba(56, 189, 248, 0.28); color: var(--ink); }
+
+  html, body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--paper);
+    color: var(--ink);
+    font: 14px/1.5 var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Top studio bar */
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 14px 28px;
+    border-bottom: 1.5px solid var(--rule-strong);
+    background: var(--paper);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .brand h1 {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1;
+  }
+
+  .version {
+    font: 600 12px/1 var(--mono);
+    color: var(--muted);
+    padding-left: 10px;
+    border-left: 1px solid var(--rule);
+  }
+
+  .telemetry {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    font: 500 12.5px/1.2 var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    font-weight: 600;
+    background: rgba(100, 116, 139, 0.12);
+    color: var(--ink-soft);
+  }
+
+  .status-pill.good { background: var(--good-bg); color: var(--good); }
+  .status-pill.warn { background: var(--warn-bg); color: var(--warn); }
+  .status-pill.bad  { background: var(--bad-bg); color: var(--bad); }
+
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+
+  .metric { color: var(--ink-soft); }
+
+  .lang-switch {
+    display: inline-flex;
+    border: 1px solid var(--rule-strong);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+
+  .lang-switch button {
+    border: 0;
+    border-radius: 0;
+    padding: 4px 9px;
+    font: 700 11.5px/1 var(--mono);
+    background: transparent;
+    color: var(--ink-soft);
+    cursor: pointer;
+  }
+
+  .lang-switch button.active {
+    background: var(--ink);
+    color: #fff;
+  }
+
+  /* Two-column editorial workspace */
+  .workspace {
+    display: grid;
+    grid-template-columns: 372px 1fr;
+    min-height: calc(100vh - 61px);
+  }
+
+  @media (max-width: 960px) {
+    .workspace { grid-template-columns: 1fr; }
+    .rail { border-right: 0 !important; border-bottom: 1.5px solid var(--rule-strong); }
+  }
+
+  .rail {
+    padding: 24px 26px 32px;
+    border-right: 1.5px solid var(--rule-strong);
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+    background: var(--paper);
+  }
+
+  .section-title {
+    margin: 0 0 12px;
+    font-size: 15px;
+    font-weight: 800;
+    letter-spacing: -0.015em;
+    padding-bottom: 6px;
+    border-bottom: 1.5px solid var(--rule-strong);
+  }
+
+  .form-grid {
+    display: grid;
+    grid-template-columns: 108px 1fr;
+    align-items: center;
+    gap: 10px 12px;
+  }
+
+  label {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink-soft);
+  }
+
+  select, input[type="text"], input[type="url"] {
+    width: 100%;
+    padding: 7px 10px;
+    border: 1px solid rgba(11, 17, 23, 0.24);
+    border-radius: 6px;
+    background: #fff;
+    color: var(--ink);
+    font: 500 13px/1.3 var(--sans);
+  }
+
+  select:focus-visible, input:focus-visible, button:focus-visible {
+    outline: 2px solid var(--cyan);
+    outline-offset: 2px;
+  }
+
+  .btn-row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+  }
+
+  button {
+    padding: 8px 13px;
+    border: 1px solid var(--rule-strong);
+    border-radius: 6px;
+    background: #fff;
+    color: var(--ink);
+    font: 700 13px/1.2 var(--sans);
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+
+  button:hover:not(:disabled) { background: rgba(11, 17, 23, 0.06); }
+  button:disabled { opacity: 0.45; cursor: default; }
+
+  button.primary {
+    background: var(--ink);
+    color: #fff;
+    border-color: var(--ink);
+  }
+
+  button.primary:hover:not(:disabled) {
+    background: var(--cyan);
+    border-color: var(--cyan);
+  }
+
+  button.mini {
+    padding: 5px 9px;
+    font: 600 11.5px/1.2 var(--mono);
+  }
+
+  details {
+    margin-top: 10px;
+    border-top: 1px solid var(--rule);
+    padding-top: 10px;
+  }
+
+  summary {
+    cursor: pointer;
+    font: 700 12.5px/1.3 var(--sans);
+    color: var(--ink-soft);
+    user-select: none;
+  }
+
+  .ext-stack {
+    display: grid;
+    gap: 7px;
+    margin-top: 10px;
+  }
+
+  .inline {
+    display: flex;
+    gap: 6px;
+  }
+
+  /* Hairline model ledger */
+  .ledger {
+    border-top: 1px solid var(--rule);
+  }
+
+  .ledger-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--rule);
+    font-size: 12.5px;
+  }
+
+  .ledger-row code {
+    font: 600 12px/1 var(--mono);
+    color: var(--ink);
+  }
+
+  .tag {
+    font: 600 11px/1 var(--mono);
+    padding: 3px 7px;
+    border-radius: 4px;
+  }
+
+  .tag.ok { background: var(--good-bg); color: var(--good); }
+  .tag.miss { background: rgba(100, 116, 139, 0.12); color: var(--muted); }
+
+  .hint {
+    margin: 8px 0 0;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .hint code {
+    font-family: var(--mono);
+    color: var(--ink);
+    background: rgba(11, 17, 23, 0.06);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+
+  /* Right Manga Light-Table Stage */
+  .stage {
+    position: relative;
+    padding: 28px 32px;
+    background-color: var(--stage);
+    background-image: radial-gradient(rgba(148, 163, 184, 0.16) 1.1px, transparent 1.1px);
+    background-size: 14px 14px;
+    color: var(--stage-text);
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .stage-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .stage-bar h2 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+  }
+
+  .stage-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .stage-actions button {
+    border-color: rgba(241, 245, 249, 0.24);
+    background: rgba(15, 23, 32, 0.7);
+    color: var(--stage-text);
+  }
+
+  .stage-actions button:hover:not(:disabled) {
+    border-color: var(--cyan-bright);
+    background: rgba(56, 189, 248, 0.14);
+  }
+
+  .stage-actions button.primary {
+    border-color: var(--cyan-bright);
+    background: var(--cyan-bright);
+    color: #062134;
+  }
+
+  .stage-actions button.primary:hover:not(:disabled) {
+    background: #7dd3fc;
+  }
+
+  .dropzone {
+    flex: 1;
+    min-height: 440px;
+    border: 1.5px dashed rgba(56, 189, 248, 0.45);
+    border-radius: 10px;
+    background: rgba(11, 17, 23, 0.48);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 24px;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+  }
+
+  .dropzone.dragover {
+    border-color: var(--cyan-bright);
+    background: rgba(56, 189, 248, 0.1);
+  }
+
+  .dropzone strong { font-size: 16px; }
+  .dropzone span { color: #94a3b8; font-size: 13px; max-width: 420px; }
+
+  /* Interactive Before / After comparison viewer */
+  .compare-shell {
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .compare-shell.visible { display: flex; }
+
+  .compare-frame {
+    position: relative;
+    max-width: 100%;
+    max-height: 68vh;
+    border-radius: 8px;
+    overflow: hidden;
+    user-select: none;
+    box-shadow: 0 24px 54px rgba(0, 0, 0, 0.6), 0 0 0 1.5px rgba(56, 189, 248, 0.5);
+    background: #fff;
+  }
+
+  .compare-frame img {
+    display: block;
+    max-width: 100%;
+    max-height: 68vh;
+    width: auto;
+    height: auto;
+    pointer-events: none;
+  }
+
+  .compare-after {
+    position: absolute;
+    inset: 0;
+    clip-path: inset(0 0 0 0);
+  }
+
+  .compare-after img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+
+  .compare-divider {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 2px;
+    background: var(--cyan-bright);
+    pointer-events: none;
+  }
+
+  .compare-knob {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    background: #0b1117;
+    border: 2px solid var(--cyan-bright);
+    color: var(--cyan-bright);
+    display: grid;
+    place-items: center;
+    font: 700 12px/1 var(--mono);
+  }
+
+  .slider-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: min(520px, 100%);
+    font: 600 11.5px/1 var(--mono);
+    color: #cbd5e1;
+  }
+
+  .slider-row input[type="range"] {
+    flex: 1;
+    accent-color: var(--cyan-bright);
+    cursor: ew-resize;
+  }
+
+  .timings {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    font: 500 12px/1.3 var(--mono);
+    font-variant-numeric: tabular-nums;
+    color: #94a3b8;
+  }
+
+  .timings strong { color: var(--cyan-bright); }
+
+  .bubbles-list {
+    width: 100%;
+    max-width: 820px;
+    border-top: 1px solid rgba(148, 163, 184, 0.2);
+    margin-top: 4px;
+    max-height: 220px;
+    overflow: auto;
+  }
+
+  .bubble-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+    padding: 7px 4px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    font-size: 12.5px;
+  }
+
+  .bubble-row .src { color: #94a3b8; }
+  .bubble-row .dst { color: #f8fafc; font-weight: 500; }
+
+  .notice {
+    min-height: 18px;
+    font: 600 12.5px/1.4 var(--mono);
+    color: var(--cyan-bright);
+  }
+
+  .notice.bad { color: #fca5a5; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg width="32" height="32" viewBox="0 0 256 256" fill="none" aria-hidden="true">
+        <rect x="8" y="8" width="240" height="240" rx="56" fill="#0B1117"/>
+        <path d="M56 104V72C56 63.163 63.163 56 72 56H104" stroke="#38BDF8" stroke-width="24" stroke-linecap="round"/>
+        <path d="M152 56H184C192.837 56 200 63.163 200 72V104" stroke="#38BDF8" stroke-width="24" stroke-linecap="round"/>
+        <path d="M56 152V184C56 192.837 63.163 200 72 200H104" stroke="#38BDF8" stroke-width="24" stroke-linecap="round"/>
+        <path d="M152 200H184C192.837 200 200 192.837 200 184V152" stroke="#38BDF8" stroke-width="24" stroke-linecap="round"/>
+        <rect x="76" y="114" width="104" height="28" rx="14" fill="#E0F2FE"/>
+        <circle cx="128" cy="128" r="15" fill="#0284C7"/>
+      </svg>
+      <h1>Everyweeb</h1>
+      <span id="version-tag" class="version">v1.3</span>
+    </div>
+
+    <div class="telemetry">
+      <span id="status-pill" class="status-pill"><span class="dot"></span><span id="status-text">Checking...</span></span>
+      <span id="profile-metric" class="metric">—</span>
+      <span id="vram-metric" class="metric">VRAM —</span>
+      <span id="cache-metric" class="metric">Cache: 0</span>
+      <button id="clear-cache-btn" type="button" class="mini" data-i18n="btnClearCache">Clear cache</button>
+      <div class="lang-switch" role="group" aria-label="Interface language">
+        <button id="ui-en" type="button">EN</button>
+        <button id="ui-vi" type="button">VI</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="rail">
+      <section>
+        <h2 class="section-title" data-i18n="secControls">Translation Settings</h2>
+        <div class="form-grid">
+          <label for="source-lang" data-i18n="lblSource">Source</label>
+          <select id="source-lang">
+            <option value="auto" data-i18n="optAuto">Auto (JA / ZH)</option>
+            <option value="ja">Japanese (JA)</option>
+            <option value="zh-Hans">Chinese (ZH)</option>
+          </select>
+
+          <label for="target-lang" data-i18n="lblTarget">Target</label>
+          <select id="target-lang">
+            <option value="en">English (EN)</option>
+            <option value="vi">Tiếng Việt (VI)</option>
+            <option value="es">Español (ES)</option>
+            <option value="pt-BR">Português BR (PT-BR)</option>
+            <option value="id">Bahasa Indonesia (ID)</option>
+            <option value="fr">Français (FR)</option>
+            <option value="de">Deutsch (DE)</option>
+            <option value="ru">Русский (RU)</option>
+          </select>
+
+          <label for="model-select" data-i18n="lblModel">Local LLM</label>
+          <select id="model-select">
+            <option value="auto">Auto (GPU Profile)</option>
+          </select>
+
+          <label for="sfx-mode" data-i18n="lblSfx">SFX Mode</label>
+          <select id="sfx-mode">
+            <option value="replace" data-i18n="optSfxReplace">Smart replace</option>
+            <option value="note" data-i18n="optSfxNote">Keep + note</option>
+            <option value="keep" data-i18n="optSfxKeep">Keep original</option>
+          </select>
+        </div>
+
+        <details>
+          <summary data-i18n="sumByo">Use existing Ollama / LM Studio (loopback)</summary>
+          <div class="ext-stack">
+            <div class="inline">
+              <button type="button" class="mini" id="preset-ollama">Ollama</button>
+              <button type="button" class="mini" id="preset-lmstudio">LM Studio</button>
+              <button type="button" class="mini" id="preset-builtin" data-i18n="btnBuiltin">Built-in</button>
+            </div>
+            <input id="llm-url" type="url" spellcheck="false" placeholder="http://127.0.0.1:11434/v1">
+            <div class="inline">
+              <input id="llm-model" type="text" list="ext-models" spellcheck="false" placeholder="qwen3:4b">
+              <button type="button" class="mini" id="detect-models" data-i18n="btnDetect">Detect</button>
+            </div>
+            <datalist id="ext-models"></datalist>
+          </div>
+        </details>
+      </section>
+
+      <section>
+        <h2 class="section-title" data-i18n="secModels">Installed Models (Apache-2.0)</h2>
+        <div id="models-ledger" class="ledger"></div>
+        <p class="hint" data-i18n="hintDownload">Add more anytime: <code>.\.venv\Scripts\python.exe -m app.assets llm --models qwen3_4b</code></p>
+      </section>
+
+      <section>
+        <h2 class="section-title" data-i18n="secExt">Browser Extension (Chrome / Edge / Brave)</h2>
+        <p class="hint" data-i18n="extStep1">1. Open <code>chrome://extensions</code> and enable <strong>Developer mode</strong>.</p>
+        <p class="hint" data-i18n="extStep2">2. Click <strong>Load unpacked</strong> and select the <code>extension/</code> folder.</p>
+        <p class="hint" data-i18n="extStep3">3. Press <code>Alt+V</code> to compare, or hold <code>Shift</code> to inspect raw JP/ZH text.</p>
+      </section>
+    </aside>
+
+    <section class="stage">
+      <div class="stage-bar">
+        <h2 data-i18n="stageTitle">Instant Local Playground</h2>
+        <div class="stage-actions">
+          <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+          <button id="pick-file-btn" type="button" data-i18n="btnPick">Open manga page</button>
+          <button id="run-btn" type="button" class="primary" disabled data-i18n="btnTranslate">Translate page</button>
+          <button id="download-btn" type="button" disabled data-i18n="btnDownload">Save result</button>
+        </div>
+      </div>
+
+      <div id="notice" class="notice" role="status" aria-live="polite"></div>
+
+      <div id="dropzone" class="dropzone" tabindex="0">
+        <strong data-i18n="dropTitle">Drop a manga page here, click to browse, or press Ctrl+V</strong>
+        <span data-i18n="dropSub">100% local on 127.0.0.1 — test OCR, redraw, and translation right here before reading in the browser.</span>
+      </div>
+
+      <div id="compare-shell" class="compare-shell">
+        <div class="compare-frame">
+          <img id="img-before" alt="Original manga page">
+          <div id="after-wrap" class="compare-after">
+            <img id="img-after" alt="Translated manga page">
+          </div>
+          <div id="divider" class="compare-divider"><span class="compare-knob">&harr;</span></div>
+        </div>
+
+        <div class="slider-row">
+          <span data-i18n="lblBefore">ORIGINAL</span>
+          <input id="compare-slider" type="range" min="0" max="100" value="100" aria-label="Before and after split">
+          <span data-i18n="lblAfter">TRANSLATED</span>
+        </div>
+
+        <div id="timings" class="timings"></div>
+        <div id="bubbles-list" class="bubbles-list"></div>
+      </div>
+    </section>
+  </main>
+
+<script>
+(() => {
+  const STRINGS = {
+    en: {
+      btnClearCache: "Clear cache",
+      secControls: "Translation Settings",
+      lblSource: "Source",
+      optAuto: "Auto (JA / ZH)",
+      lblTarget: "Target",
+      lblModel: "Local LLM",
+      lblSfx: "SFX Mode",
+      optSfxReplace: "Smart replace",
+      optSfxNote: "Keep + note",
+      optSfxKeep: "Keep original",
+      sumByo: "Use existing Ollama / LM Studio (loopback)",
+      btnBuiltin: "Built-in",
+      btnDetect: "Detect",
+      secModels: "Installed Models (Apache-2.0)",
+      hintDownload: "Add more anytime: <code>.\\.venv\\Scripts\\python.exe -m app.assets llm --models qwen3_4b</code>",
+      secExt: "Browser Extension (Chrome / Edge / Brave)",
+      extStep1: "1. Open <code>chrome://extensions</code> and enable <strong>Developer mode</strong>.",
+      extStep2: "2. Click <strong>Load unpacked</strong> and select the <code>extension/</code> folder.",
+      extStep3: "3. Press <code>Alt+V</code> to compare, or hold <code>Shift</code> to inspect raw JP/ZH text.",
+      stageTitle: "Instant Local Playground",
+      btnPick: "Open manga page",
+      btnTranslate: "Translate page",
+      btnDownload: "Save result",
+      dropTitle: "Drop a manga page here, click to browse, or press Ctrl+V",
+      dropSub: "100% local on 127.0.0.1 — test OCR, redraw, and translation right here before reading in the browser.",
+      lblBefore: "ORIGINAL",
+      lblAfter: "TRANSLATED",
+      statusReady: "Connected",
+      statusLoading: "Loading models...",
+      statusOffline: "Server offline",
+      installed: "Installed",
+      notDownloaded: "Not downloaded",
+      translating: "Translating locally on your GPU...",
+      done: "Done! Drag the slider to compare original vs translated.",
+      cacheCleared: (n) => `Cleared ${n} cached page(s).`,
+      modelsFound: (n) => `Found ${n} model(s) on local endpoint.`,
+    },
+    vi: {
+      btnClearCache: "Xóa cache",
+      secControls: "Cài đặt dịch cục bộ",
+      lblSource: "Ngôn ngữ gốc",
+      optAuto: "Tự động (Nhật / Trung)",
+      lblTarget: "Dịch sang",
+      lblModel: "Model LLM",
+      lblSfx: "Hiệu ứng SFX",
+      optSfxReplace: "Thay thông minh",
+      optSfxNote: "Giữ gốc + ghi chú",
+      optSfxKeep: "Giữ nguyên SFX",
+      sumByo: "Dùng Ollama / LM Studio sẵn có (loopback)",
+      btnBuiltin: "Mặc định",
+      btnDetect: "Quét",
+      secModels: "Model đã tải (Apache-2.0)",
+      hintDownload: "Tải thêm model bất cứ lúc nào: <code>.\\.venv\\Scripts\\python.exe -m app.assets llm --models qwen3_4b</code>",
+      secExt: "Tiện ích trình duyệt (Chrome / Edge / Brave)",
+      extStep1: "1. Mở <code>chrome://extensions</code> và bật <strong>Developer mode</strong>.",
+      extStep2: "2. Bấm <strong>Load unpacked</strong> rồi chọn thư mục <code>extension/</code>.",
+      extStep3: "3. Bấm <code>Alt+V</code> so bản gốc, hoặc giữ <code>Shift</code> để soi & chép chữ gốc.",
+      stageTitle: "Bàn thử dịch trực tiếp tại máy",
+      btnPick: "Chọn ảnh truyện",
+      btnTranslate: "Dịch trang này",
+      btnDownload: "Lưu ảnh kết quả",
+      dropTitle: "Kéo thả 1 trang truyện vào đây, bấm để chọn hoặc dán Ctrl+V",
+      dropSub: "Chạy 100% tại 127.0.0.1 — thử ngay OCR, xóa chữ và dịch bằng GPU của bạn.",
+      lblBefore: "BẢN GỐC",
+      lblAfter: "BẢN DỊCH",
+      statusReady: "Đã kết nối",
+      statusLoading: "Đang nạp model...",
+      statusOffline: "Server chưa chạy",
+      installed: "Đã tải",
+      notDownloaded: "Chưa tải",
+      translating: "Đang dịch cục bộ trên GPU của bạn...",
+      done: "Xong! Kéo thanh trượt để so sánh bản gốc và bản dịch.",
+      cacheCleared: (n) => `Đã xóa ${n} trang trong cache.`,
+      modelsFound: (n) => `Tìm thấy ${n} model trên endpoint cục bộ.`,
+    },
+  };
+
+  const $ = (id) => document.getElementById(id);
+  let lang = (navigator.language || "en").toLowerCase().startsWith("vi") ? "vi" : "en";
+  let sourceDataUrl = "";
+  let sourceName = "manga-page.png";
+  let resultDataUrl = "";
+  let lastHealth = null;
+
+  function applyLang(next) {
+    lang = next;
+    document.documentElement.lang = lang;
+    $("ui-en").classList.toggle("active", lang === "en");
+    $("ui-vi").classList.toggle("active", lang === "vi");
+    const dict = STRINGS[lang];
+    for (const el of document.querySelectorAll("[data-i18n]")) {
+      const val = dict[el.dataset.i18n];
+      if (typeof val === "string") {
+        if (val.includes("<")) el.innerHTML = val;
+        else el.textContent = val;
+      }
+    }
+    if (lastHealth) renderHealth(lastHealth);
+  }
+
+  function setNotice(text, isBad = false) {
+    $("notice").textContent = text;
+    $("notice").classList.toggle("bad", isBad);
+  }
+
+  function renderHealth(h) {
+    lastHealth = h;
+    const dict = STRINGS[lang];
+    const pill = $("status-pill");
+    pill.className = `status-pill ${h.ready ? "good" : "warn"}`;
+    $("status-text").textContent = h.ready ? dict.statusReady : dict.statusLoading;
+    if (h.version) $("version-tag").textContent = `v${h.version}`;
+    $("profile-metric").textContent = `${h.profile || "auto"} · ${h.backend || "local"}`;
+    if (h.vram_total_mb > 0) {
+      $("vram-metric").textContent = `VRAM ${(h.vram_used_mb / 1024).toFixed(1)} / ${(h.vram_total_mb / 1024).toFixed(1)} GB`;
+    } else {
+      $("vram-metric").textContent = "VRAM —";
+    }
+    $("cache-metric").textContent = `Cache: ${h.cache_entries ?? 0}`;
+
+    const installed = new Set(h.models_installed || []);
+    const available = h.models_available || [];
+    const sel = $("model-select");
+    const prev = sel.value || "auto";
+    sel.innerHTML = `<option value="auto">Auto (${h.default_model || "profile"})</option>` +
+      available.map((id) => `<option value="${id}">${id}${installed.has(id) ? "" : ` (${dict.notDownloaded})`}</option>`).join("");
+    sel.value = available.includes(prev) ? prev : "auto";
+
+    $("models-ledger").innerHTML = available.map((id) => {
+      const has = installed.has(id);
+      return `<div class="ledger-row"><code>${id}</code><span class="tag ${has ? "ok" : "miss"}">${has ? dict.installed : dict.notDownloaded}</span></div>`;
+    }).join("");
+  }
+
+  async function pollHealth() {
+    try {
+      const r = await fetch("/health", { cache: "no-store" });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      renderHealth(await r.json());
+    } catch {
+      $("status-pill").className = "status-pill bad";
+      $("status-text").textContent = STRINGS[lang].statusOffline;
+    }
+  }
+
+  function updateSplit(pct) {
+    const p = Math.max(0, Math.min(100, Number(pct)));
+    $("after-wrap").style.clipPath = `inset(0 ${100 - p}% 0 0)`;
+    $("divider").style.left = `${p}%`;
+  }
+
+  function loadImageFile(file) {
+    if (!file || !file.type.startsWith("image/")) return;
+    sourceName = file.name || "manga-page.png";
+    const reader = new FileReader();
+    reader.onload = () => {
+      sourceDataUrl = String(reader.result || "");
+      resultDataUrl = "";
+      $("img-before").src = sourceDataUrl;
+      $("img-after").src = sourceDataUrl;
+      $("dropzone").style.display = "none";
+      $("compare-shell").classList.add("visible");
+      $("run-btn").disabled = false;
+      $("download-btn").disabled = true;
+      $("timings").textContent = "";
+      $("bubbles-list").innerHTML = "";
+      updateSplit(0);
+      $("compare-slider").value = "0";
+      setNotice("");
+    };
+    reader.readAsDataURL(file);
+  }
+
+  async function runTranslate() {
+    if (!sourceDataUrl) return;
+    $("run-btn").disabled = true;
+    setNotice(STRINGS[lang].translating);
+    try {
+      const body = {
+        image_base64: sourceDataUrl,
+        language: $("source-lang").value,
+        target_lang: $("target-lang").value,
+        model: $("model-select").value,
+        sfx_mode: $("sfx-mode").value,
+        mode: "web_redraw",
+        priority: "high",
+      };
+      const llmUrl = $("llm-url").value.trim();
+      const llmModel = $("llm-model").value.trim();
+      if (llmUrl) {
+        body.llm_url = llmUrl;
+        if (llmModel) body.llm_model = llmModel;
+      }
+      const res = await fetch("/v1/translate-page", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok || data.status !== "ok") {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      const mime = data.image_mime || "image/webp";
+      resultDataUrl = `data:${mime};base64,${data.image_base64}`;
+      $("img-after").src = resultDataUrl;
+      $("download-btn").disabled = false;
+      $("compare-slider").value = "100";
+      updateSplit(100);
+
+      const t = data.timings || {};
+      $("timings").innerHTML = [
+        `Detect <strong>${Math.round(t.detect_ms || 0)}ms</strong>`,
+        `OCR <strong>${Math.round(t.ocr_ms || 0)}ms</strong>`,
+        `Redraw <strong>${Math.round(t.redraw_ms || 0)}ms</strong>`,
+        `LLM <strong>${Math.round(t.translate_ms || 0)}ms</strong>`,
+        `Typeset <strong>${Math.round(t.typeset_ms || 0)}ms</strong>`,
+        `Total <strong>${((t.total_ms || 0) / 1000).toFixed(2)}s</strong>${data.cached ? " (cached)" : ""}`,
+      ].map((s) => `<span>${s}</span>`).join("");
+
+      const list = Array.isArray(data.bubbles) ? data.bubbles : [];
+      $("bubbles-list").innerHTML = list.map((b) => {
+        const src = (b.src || "").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]));
+        const dst = (b.text || "").replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]));
+        return `<div class="bubble-row"><span class="src">${src}</span><span class="dst">${dst}</span></div>`;
+      }).join("");
+
+      setNotice(STRINGS[lang].done);
+      pollHealth();
+    } catch (err) {
+      setNotice(err.message || String(err), true);
+    } finally {
+      $("run-btn").disabled = false;
+    }
+  }
+
+  $("ui-en").addEventListener("click", () => applyLang("en"));
+  $("ui-vi").addEventListener("click", () => applyLang("vi"));
+  $("compare-slider").addEventListener("input", (e) => updateSplit(e.target.value));
+  $("pick-file-btn").addEventListener("click", () => $("file-input").click());
+  $("dropzone").addEventListener("click", () => $("file-input").click());
+  $("file-input").addEventListener("change", (e) => loadImageFile(e.target.files?.[0]));
+  $("run-btn").addEventListener("click", runTranslate);
+
+  $("download-btn").addEventListener("click", () => {
+    if (!resultDataUrl) return;
+    const a = document.createElement("a");
+    a.href = resultDataUrl;
+    const ext = resultDataUrl.startsWith("data:image/png") ? "png" : "webp";
+    a.download = sourceName.replace(/\.[^.]+$/, "") + `_everyweeb.${ext}`;
+    a.click();
+  });
+
+  $("clear-cache-btn").addEventListener("click", async () => {
+    try {
+      const r = await fetch("/v1/cache/clear", { method: "POST" });
+      const d = await r.json();
+      setNotice(STRINGS[lang].cacheCleared(d.cleared ?? 0));
+      pollHealth();
+    } catch (err) {
+      setNotice(err.message || String(err), true);
+    }
+  });
+
+  $("preset-ollama").addEventListener("click", () => { $("llm-url").value = "http://127.0.0.1:11434/v1"; });
+  $("preset-lmstudio").addEventListener("click", () => { $("llm-url").value = "http://127.0.0.1:1234/v1"; });
+  $("preset-builtin").addEventListener("click", () => { $("llm-url").value = ""; $("llm-model").value = ""; });
+
+  $("detect-models").addEventListener("click", async () => {
+    const u = $("llm-url").value.trim();
+    if (!u) return;
+    try {
+      const r = await fetch(`/v1/external-models?url=${encodeURIComponent(u)}`);
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      const models = d.models || [];
+      $("ext-models").innerHTML = models.map((m) => `<option value="${m}"></option>`).join("");
+      if (models.length && !$("llm-model").value.trim()) $("llm-model").value = models[0];
+      setNotice(STRINGS[lang].modelsFound(models.length));
+    } catch (err) {
+      setNotice(err.message || String(err), true);
+    }
+  });
+
+  const dz = $("dropzone");
+  ["dragenter", "dragover"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("dragover"); }));
+  ["dragleave", "drop"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove("dragover"); }));
+  dz.addEventListener("drop", (e) => loadImageFile(e.dataTransfer?.files?.[0]));
+  window.addEventListener("paste", (e) => {
+    const item = Array.from(e.clipboardData?.items || []).find((i) => i.type.startsWith("image/"));
+    if (item) loadImageFile(item.getAsFile());
+  });
+
+  applyLang(lang);
+  pollHealth();
+  setInterval(pollHealth, 5000);
+})();
+</script>
+</body>
+</html>
