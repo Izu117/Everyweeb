@@ -13,6 +13,10 @@
 
 [English](README.md) · [Tiếng Việt](README.vi.md) · [Tải bản phát hành (Release)](https://github.com/Izu117/Everyweeb/releases/latest) · [Giấy phép bên thứ ba](THIRD_PARTY_LICENSES.md)
 
+![Everyweeb dịch lời thoại trong truyện Pepper&Carrot](docs/everyweeb-demo.gif)
+
+*Minh họa trích từ [Pepper&Carrot](https://www.peppercarrot.com/) của David Revoy ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). Lời thoại do Everyweeb dịch.*
+
 ![Minh họa trước và sau khi dịch thật bằng Everyweeb](docs/demo-before-after.png)
 
 ![Minh họa đa ngôn ngữ Everyweeb](docs/demo-multilang.png)

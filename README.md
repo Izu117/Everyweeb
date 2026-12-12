@@ -14,6 +14,10 @@
 
 [English](README.md) · [Tiếng Việt](README.vi.md) · [Download Release](https://github.com/Izu117/Everyweeb/releases/latest) · [Extension Guide](extension/README.md) · [Licenses](THIRD_PARTY_LICENSES.md)
 
+![Everyweeb translating dialogue in Pepper&Carrot](docs/everyweeb-demo.gif)
+
+*Adapted from [Pepper&Carrot](https://www.peppercarrot.com/) by David Revoy ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). Dialogue translated by Everyweeb.*
+
 ![Everyweeb Real Before and After Demo](docs/demo-before-after.png)
 
 ![Everyweeb Multi-Language Showcase](docs/demo-multilang.png)
