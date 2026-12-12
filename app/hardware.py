@@ -12,7 +12,7 @@ import sys
 
 from app.profiles import (
     PROFILES,
-    TORCH_CPU,
+    profile_names,
     TORCH_CU124,
     TORCH_CU128,
     HardwareProfile,
@@ -300,7 +300,7 @@ def verify_torch_runtime(profile: HardwareProfile) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Inspect GPU hardware and choose an Everyweeb profile.")
-    parser.add_argument("--profile", default="auto", choices=("auto", *PROFILES.keys()))
+    parser.add_argument("--profile", default="auto", choices=profile_names())
     parser.add_argument("--backend", default="auto", choices=("auto", "cuda-12.4", "cuda-13.5", "vulkan"))
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     parser.add_argument("--save", action="store_true", help="Persist detected settings to config.local.json")

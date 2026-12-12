@@ -25,6 +25,20 @@ def _png_b64(color):
 
 
 class FolderCliTests(unittest.IsolatedAsyncioTestCase):
+    async def test_output_collisions_fail_before_start_even_on_resume(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = ("01.jpg", "01.png", "Page.png", "page.jpg")
+            for name in names:
+                (root / name).touch()
+            engine = SimpleNamespace(start=AsyncMock())
+            with self.assertRaisesRegex(ValueError, "Rename") as error:
+                await cli.translate_folder(root, root / "out", engine=engine, resume=True)
+            for name in names:
+                self.assertIn(name, str(error.exception))
+            engine.start.assert_not_awaited()
+            self.assertFalse((root / "out").exists())
+
     def test_natural_numeric_ordering(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

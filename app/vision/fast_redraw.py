@@ -73,11 +73,6 @@ def _ring_pixels(rgb, box, mask):
     return area[ring]
 
 
-def sample_region_bg_color(rgb, box, mask) -> list[int]:
-    pixels = _ring_pixels(rgb, box, mask)
-    return np.median(pixels, axis=0).astype(int).tolist() if pixels.size else [255, 255, 255]
-
-
 def _skip_regions(skip_boxes, width, height):
     indices, boxes = set(), set()
     for entry in () if skip_boxes is None else skip_boxes:
@@ -435,26 +430,3 @@ async def redraw_hybrid(
         "cluster_count": cluster_count,
         "elapsed_ms": _elapsed_ms(started),
     }
-
-
-def redraw_overlay_only(rgb, regions, raw_mask) -> tuple[np.ndarray, dict]:
-    started = perf_counter()
-    repaired = rgb.copy()
-    height, width = rgb.shape[:2]
-    fill_count = 0
-    for region in regions:
-        box = clamped_box(region, width, height)
-        x0, y0, x1, y1 = box
-        if x1 <= x0 or y1 <= y0:
-            continue
-        left, top, right, bottom = _expanded_box(box, width, height, 3)
-        area = rgb[top:bottom, left:right]
-        border = _border_strip(area.shape[:2])
-        border[y0 - top:y1 - top, x0 - left:x1 - left] = False
-        pixels = area[border]
-        if not pixels.size:
-            pixels = area[_border_strip(area.shape[:2])]
-        color = tuple(map(int, np.median(pixels, axis=0)))
-        cv2.rectangle(repaired, (x0, y0), (x1 - 1, y1 - 1), color, cv2.FILLED)
-        fill_count += 1
-    return repaired, {"fill_count": fill_count, "elapsed_ms": _elapsed_ms(started)}

@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass
 from typing import Literal
 
 LLAMA_TAG = "b12306"
+# Verified SHA-256 of the 56,255,988-byte GitHub codeload ZIP for MIT_REV.
+MIT_ARCHIVE_SHA256: str = "ac8840176983f2955257b55745a4075b257136d02d7331d130b5301767850640"
 MIT_REV = "0a8c4c5b9c89dcd7ef32984ee1c400157225c58e"
 
 LLAMA_RELEASE_BASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}"

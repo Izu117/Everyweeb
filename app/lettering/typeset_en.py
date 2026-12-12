@@ -108,18 +108,6 @@ def _spoken(kana: str) -> bool:
     return kana in SPOKEN_WORDS or bool(SENTENCE_CUE.search(kana))
 
 
-def short_sfx(text: str) -> bool:
-    text = normalize_sfx(text)
-    kana = "".join(KANA.findall(text)).translate(_TO_HIRAGANA)
-    return (
-        bool(kana)
-        and 0 < len(text) <= 4
-        and "。" not in text
-        and not _spoken(kana)
-        and all(KATAKANA.fullmatch(char) or unicodedata.category(char)[0] in "PS" for char in text)
-    )
-
-
 def is_sfx_candidate(source: str, sfx_map: dict[str, str], ring_std: float = RING_THRESHOLD) -> bool:
     text = normalize_sfx(source)
     if ring_std < RING_THRESHOLD or not (KANA.search(text) or HAN.search(text)):

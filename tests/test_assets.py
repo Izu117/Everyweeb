@@ -23,6 +23,46 @@ class AssetsTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Checksum mismatch"):
                 assets.download_file("https://example.invalid/weights.bin", target, "0" * 64)
 
+    def test_upstream_digest_required_and_verified_before_extraction(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "cache" / "downloads" / f"manga-image-translator-{assets.MIT_REV}.zip"
+            archive.parent.mkdir(parents=True)
+            with zipfile.ZipFile(archive, "w") as zipped:
+                zipped.writestr(f"{archive.stem}/manga_translator/__init__.py", "")
+            with patch.object(assets, "safe_extract_zip") as extract:
+                with self.assertRaisesRegex(RuntimeError, "required"):
+                    assets.download_file("https://example.invalid", archive, require_sha256=True)
+                with self.assertRaisesRegex(RuntimeError, "required"):
+                    assets.ensure_upstream_source(root, None)
+                with self.assertRaisesRegex(RuntimeError, "Checksum mismatch"):
+                    assets.ensure_upstream_source(root, "0" * 64)
+                extract.assert_not_called()
+            digest = sha256(archive.read_bytes()).hexdigest()
+            dest = assets.ensure_upstream_source(root, digest, require_sha256=True)
+            receipt = assets.read_json(dest / ".everyweeb-source.json")
+            self.assertEqual(receipt["sha256"], digest)
+            self.assertTrue(receipt["verified"])
+            self.assertEqual(assets.ensure_upstream_source(root, digest), dest)
+            self.assertEqual(assets.ensure_upstream_source(root, None, require_sha256=False), dest)
+            with self.assertRaisesRegex(RuntimeError, "receipt"):
+                assets.ensure_upstream_source(root, "0" * 64)
+
+    def test_default_upstream_pin_rejects_bad_download_before_extraction(self):
+        self.assertRegex(assets.MIT_ARCHIVE_SHA256, r"\A[0-9a-f]{64}\Z")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch.object(assets.shutil, "which", return_value=None),
+                patch.object(assets.urllib.request, "urlopen") as response,
+                patch.object(assets, "safe_extract_zip") as extract,
+            ):
+                response.return_value.__enter__.return_value.read.side_effect = [b"incomplete", b""]
+                with self.assertRaisesRegex(RuntimeError, "verification failed"):
+                    assets.ensure_upstream_source(root)
+                extract.assert_not_called()
+                self.assertFalse(list((root / "cache" / "downloads").iterdir()))
+
     def test_safe_extract_zip_blocks_path_traversal(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

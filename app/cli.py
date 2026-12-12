@@ -13,7 +13,7 @@ from PIL import Image, ImageOps
 
 from app.hardware import resolve_runtime_profile
 from app.lettering.typeset_en import SFX_MODES
-from app.profiles import MODEL_IDS, PROFILES
+from app.profiles import MODEL_IDS, profile_names
 from app.runtime import OUTPUT_DIR, ROOT, write_json
 from app.server import LANGUAGES, TARGET_LANGUAGES, LiveEngine
 
@@ -61,8 +61,16 @@ async def translate_folder(
     if not images:
         raise ValueError(f"No supported manga images found in {input_dir}")
 
-    output_dir.mkdir(parents=True, exist_ok=True)
     ext = ".png" if image_format.lower() == "png" else ".webp"
+    pages = [(source, output_dir / f"{source.stem}{ext}") for source in images]
+    by_output: dict[str, list[str]] = {}
+    for source, dest in pages:
+        by_output.setdefault(dest.name.casefold(), []).append(source.name)
+    collisions = [f"{name} <- {', '.join(inputs)}" for name, inputs in by_output.items() if len(inputs) > 1]
+    if collisions:
+        raise ValueError("Output filename collision. Rename the input files: " + "; ".join(collisions))
+
+    output_dir.mkdir(parents=True, exist_ok=True)
     owns_engine = engine is None
     if engine is None:
         root = Path(assets_root or ROOT).resolve()
@@ -80,8 +88,7 @@ async def translate_folder(
     pages_summary = []
     await engine.start(preload=True, language=language, model=model)
     try:
-        for index, source_path in enumerate(images, 1):
-            out_path = output_dir / f"{source_path.stem}{ext}"
+        for index, (source_path, out_path) in enumerate(pages, 1):
             if resume and out_path.is_file() and out_path.stat().st_size > 0:
                 print(f"[{index}/{len(images)}] Skipping existing {out_path.name}", flush=True)
                 pages_summary.append({"source": source_path.name, "output": out_path.name, "skipped": True})
@@ -163,7 +170,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--format", choices=("png", "webp"), default="png", help="Output image format")
     parser.add_argument("--quality", type=int, default=90, help="WebP quality (1–100)")
     parser.add_argument("--glossary", type=Path, help="Optional custom glossary JSON file")
-    parser.add_argument("--profile", choices=("auto", *PROFILES.keys()), default="auto")
+    parser.add_argument("--profile", choices=profile_names(), default="auto")
     parser.add_argument("--backend", choices=("auto", "cuda-12.4", "cuda-13.5", "vulkan"), default="auto")
     parser.add_argument("--resume", action="store_true", help="Skip pages already rendered in output folder")
     parser.add_argument("--assets-root", type=Path)

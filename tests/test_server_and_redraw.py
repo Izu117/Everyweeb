@@ -213,6 +213,20 @@ class ServerAndLlamaTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("cache_prompt", sent)
         self.assertNotIn("repeat_penalty", sent)
 
+    async def test_bearer_is_bound_to_configured_loopback_endpoint(self):
+        mgr = server.ResidentLlamaManager(
+            Path("root"), PROFILES["rtx_8gb"],
+            external_base_url="http://localhost:1234/v1", external_api_key="test-token",
+        )
+        self.addAsyncCleanup(mgr.close)
+        for port, expected in ((1234, "Bearer test-token"), (1235, None)):
+            url = f"http://localhost:{port}"
+            client = mgr._external_client(url + "/v1/chat/completions")
+            for path in ("/v1/models", "/v1/chat/completions"):
+                request = client.build_request("GET" if path.endswith("models") else "POST", path)
+                self.assertEqual(request.headers.get("Authorization"), expected)
+            self.assertIs(mgr._external_client(url), client)
+
     async def test_external_models_endpoint_enforces_loopback(self):
         fake_llama = SimpleNamespace(
             external_base_url="",
@@ -412,6 +426,47 @@ class ServerAndLlamaTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await tab2_again.json())["cached"])
             self.assertEqual(fake_engine.translate_page.await_count, 2)
 
+    async def test_image_limits_before_rgb_decode(self):
+        engine = SimpleNamespace(start=AsyncMock(), close=AsyncMock(), translate_page=AsyncMock())
+        app = server.create_app(engine=engine, preload_models=False)
+        async with TestClient(TestServer(app)) as client:
+            for limit in ("MAX_IMAGE_DIMENSION", "MAX_IMAGE_PIXELS"):
+                payload = {"image_base64": base64.b64encode(_png_bytes(size=(10, 4))).decode()}
+                with patch.object(server, limit, 9), patch.object(server.ImageOps, "exif_transpose") as rgb:
+                    response = await client.post("/v1/translate-page", json=payload)
+                    self.assertEqual(response.status, 413)
+                    self.assertIn("pixels", (await response.json())["error"])
+                    rgb.assert_not_called()
+            engine.translate_page.assert_not_awaited()
+
+    async def test_inflight_decode_shared_and_promoted_before_enqueue(self):
+        service = server.LiveService(None, "ja", "auto", False)
+        payload = {"image_base64": base64.b64encode(_png_bytes()).decode(), "priority": "prefetch"}
+
+        def request(priority):
+            return SimpleNamespace(content_type="application/json", json=AsyncMock(return_value={
+                **payload, "priority": priority, "image_hash": priority,
+            }))
+
+        service.decode_slots = asyncio.Semaphore(0)
+        with patch.object(server, "_decode_image", wraps=server._decode_image) as decode:
+            async with asyncio.timeout(5):
+                first = asyncio.create_task(service.translate(request("prefetch")))
+                while not service.inflight:
+                    await asyncio.sleep(0.001)
+                job = next(iter(service.inflight.values()))
+                second = asyncio.create_task(service.translate(request("high")))
+                while job.priority != "high":
+                    await asyncio.sleep(0.001)
+                service.decode_slots.release()
+                priority, _, queued = await service.queue.get()
+                self.assertIs(queued, job)
+                self.assertEqual(priority, 0)
+                job.future.set_result({"status": "ok"})
+                await asyncio.gather(first, second)
+                decode.assert_called_once()
+                self.assertTrue(service.queue.empty())
+
     async def test_http_health_and_translate_caching(self):
         fake_engine = SimpleNamespace(
             profile=PROFILES["mid_6gb"],
@@ -468,7 +523,9 @@ class ServerAndLlamaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(first.status, 200)
             self.assertFalse((await first.json())["cached"])
 
-            second = await client.post("/v1/translate-page", json=payload)
+            with patch.object(server, "_decode_image") as decode:
+                second = await client.post("/v1/translate-page", json={**payload, "image_hash": "different"})
+                decode.assert_not_called()
             self.assertEqual(second.status, 200)
             self.assertTrue((await second.json())["cached"])
             self.assertEqual(fake_engine.translate_page.await_count, 1)

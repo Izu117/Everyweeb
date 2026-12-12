@@ -184,13 +184,6 @@
     outline-offset: 2px;
   }
 
-  .btn-row {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-    margin-top: 12px;
-  }
-
   button {
     padding: 8px 13px;
     border: 1px solid var(--rule-strong);
@@ -715,6 +708,9 @@
   let sourceDataUrl = "";
   let sourceName = "manga-page.png";
   let resultDataUrl = "";
+  let resultSourceName = "";
+  let translateRequestId = 0;
+  let translateController = null;
   let lastHealth = null;
 
   function applyLang(next) {
@@ -757,14 +753,24 @@
     const available = h.models_available || [];
     const sel = $("model-select");
     const prev = sel.value || "auto";
-    sel.innerHTML = `<option value="auto">Auto (${h.default_model || "profile"})</option>` +
-      available.map((id) => `<option value="${id}">${id}${installed.has(id) ? "" : ` (${dict.notDownloaded})`}</option>`).join("");
+    sel.replaceChildren(
+      new Option(`Auto (${h.default_model || "profile"})`, "auto"),
+      ...available.map((id) => new Option(installed.has(id) ? id : `${id} (${dict.notDownloaded})`, id))
+    );
     sel.value = available.includes(prev) ? prev : "auto";
 
-    $("models-ledger").innerHTML = available.map((id) => {
+    $("models-ledger").replaceChildren(...available.map((id) => {
       const has = installed.has(id);
-      return `<div class="ledger-row"><code>${id}</code><span class="tag ${has ? "ok" : "miss"}">${has ? dict.installed : dict.notDownloaded}</span></div>`;
-    }).join("");
+      const row = document.createElement("div");
+      row.className = "ledger-row";
+      const code = document.createElement("code");
+      code.textContent = id;
+      const tag = document.createElement("span");
+      tag.className = `tag ${has ? "ok" : "miss"}`;
+      tag.textContent = has ? dict.installed : dict.notDownloaded;
+      row.append(code, tag);
+      return row;
+    }));
   }
 
   async function pollHealth() {
@@ -786,11 +792,20 @@
 
   function loadImageFile(file) {
     if (!file || !file.type.startsWith("image/")) return;
+    const id = ++translateRequestId;
+    translateController?.abort();
+    translateController = null;
+    sourceDataUrl = resultDataUrl = "";
+    $("run-btn").disabled = $("download-btn").disabled = true;
+    setNotice("");
     sourceName = file.name || "manga-page.png";
     const reader = new FileReader();
+    reader.onerror = () => {
+      if (id === translateRequestId) setNotice(reader.error.message, true);
+    };
     reader.onload = () => {
+      if (id !== translateRequestId) return;
       sourceDataUrl = String(reader.result || "");
-      resultDataUrl = "";
       $("img-before").src = sourceDataUrl;
       $("img-after").src = sourceDataUrl;
       $("dropzone").style.display = "none";
@@ -798,7 +813,7 @@
       $("run-btn").disabled = false;
       $("download-btn").disabled = true;
       $("timings").textContent = "";
-      $("bubbles-list").innerHTML = "";
+      $("bubbles-list").replaceChildren();
       updateSplit(0);
       $("compare-slider").value = "0";
       setNotice("");
@@ -807,7 +822,10 @@
   }
 
   async function runTranslate() {
-    if (!sourceDataUrl) return;
+    if (!sourceDataUrl || translateController) return;
+    const id = ++translateRequestId;
+    const requestSourceName = sourceName;
+    translateController = new AbortController();
     $("run-btn").disabled = true;
     setNotice(STRINGS[lang].translating);
     try {
@@ -828,14 +846,17 @@
       }
       const res = await fetch("/v1/translate-page", {
         method: "POST",
+        signal: translateController.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
       const data = await res.json();
+      if (id !== translateRequestId) return;
       if (!res.ok || data.status !== "ok") {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
       const mime = data.image_mime || "image/webp";
+      resultSourceName = requestSourceName;
       resultDataUrl = `data:${mime};base64,${data.image_base64}`;
       $("img-after").src = resultDataUrl;
       $("download-btn").disabled = false;
@@ -862,9 +883,12 @@
       setNotice(STRINGS[lang].done);
       pollHealth();
     } catch (err) {
-      setNotice(err.message || String(err), true);
+      if (id === translateRequestId) setNotice(err.message || String(err), true);
     } finally {
-      $("run-btn").disabled = false;
+      if (id === translateRequestId) {
+        translateController = null;
+        $("run-btn").disabled = false;
+      }
     }
   }
 
@@ -881,7 +905,7 @@
     const a = document.createElement("a");
     a.href = resultDataUrl;
     const ext = resultDataUrl.startsWith("data:image/png") ? "png" : "webp";
-    a.download = sourceName.replace(/\.[^.]+$/, "") + `_everyweeb.${ext}`;
+    a.download = resultSourceName.replace(/\.[^.]+$/, "") + `_everyweeb.${ext}`;
     a.click();
   });
 
@@ -908,7 +932,11 @@
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
       const models = d.models || [];
-      $("ext-models").innerHTML = models.map((m) => `<option value="${m}"></option>`).join("");
+      $("ext-models").replaceChildren(...models.map((model) => {
+        const option = document.createElement("option");
+        option.value = model;
+        return option;
+      }));
       if (models.length && !$("llm-model").value.trim()) $("llm-model").value = models[0];
       setNotice(STRINGS[lang].modelsFound(models.length));
     } catch (err) {

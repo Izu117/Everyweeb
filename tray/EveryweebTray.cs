@@ -65,10 +65,17 @@ namespace EveryweebTrayApp
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
 
+        private static Exception Failure(string operation)
+        {
+            int code = Marshal.GetLastWin32Error();
+            return new InvalidOperationException(operation + " failed (Win32 " + code + "): "
+                + new System.ComponentModel.Win32Exception(code).Message);
+        }
+
         public WinJobObject()
         {
             _handle = CreateJobObject(IntPtr.Zero, null);
-            if (_handle == IntPtr.Zero) return;
+            if (_handle == IntPtr.Zero) throw Failure("CreateJobObject");
 
             var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
             info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -77,7 +84,13 @@ namespace EveryweebTrayApp
             try
             {
                 Marshal.StructureToPtr(info, ptr, false);
-                SetInformationJobObject(_handle, 9, ptr, (uint)length);
+                if (!SetInformationJobObject(_handle, 9, ptr, (uint)length))
+                    throw Failure("SetInformationJobObject");
+            }
+            catch
+            {
+                Dispose();
+                throw;
             }
             finally
             {
@@ -87,10 +100,8 @@ namespace EveryweebTrayApp
 
         public void Assign(Process proc)
         {
-            if (_handle != IntPtr.Zero && proc != null && !proc.HasExited)
-            {
-                AssignProcessToJobObject(_handle, proc.Handle);
-            }
+            if (!AssignProcessToJobObject(_handle, proc.Handle))
+                throw Failure("AssignProcessToJobObject");
         }
 
         public void Dispose()
@@ -159,6 +170,9 @@ namespace EveryweebTrayApp
         private readonly Queue<string> _logRing = new Queue<string>(320);
         private readonly object _logLock = new object();
 
+        private enum ServerState { Offline, Starting, OwnedRunning, AttachedRunning, Stopping, Failed }
+        private ServerState _state;
+        private readonly ToolStripMenuItem _restartItem;
         private WinJobObject _job;
         private Process _serverProc;
         private LogViewerForm _logForm;
@@ -172,7 +186,7 @@ namespace EveryweebTrayApp
             var openDash = new ToolStripMenuItem("Open Web Dashboard (127.0.0.1:8765)", null, (s, e) => OpenUrl(ServerUrl));
             openDash.Font = new Font(openDash.Font, FontStyle.Bold);
             _toggleItem = new ToolStripMenuItem("Stop Local Server", null, (s, e) => ToggleServer());
-            var restartItem = new ToolStripMenuItem("Restart Local Server", null, (s, e) => RestartServer());
+            _restartItem = new ToolStripMenuItem("Restart Local Server", null, (s, e) => RestartServer());
             var logsItem = new ToolStripMenuItem("View Server Logs...", null, (s, e) => ShowLogs());
             var extItem = new ToolStripMenuItem("Open Extension Folder", null, (s, e) => OpenFolder(Path.Combine(_rootDir, "extension")));
             var exitItem = new ToolStripMenuItem("Exit Everyweeb", null, (s, e) => ExitApp());
@@ -184,7 +198,7 @@ namespace EveryweebTrayApp
                 new ToolStripSeparator(),
                 openDash,
                 _toggleItem,
-                restartItem,
+                _restartItem,
                 logsItem,
                 new ToolStripSeparator(),
                 extItem,
@@ -249,6 +263,15 @@ namespace EveryweebTrayApp
             }
         }
 
+        private void SetState(ServerState state)
+        {
+            _state = state;
+            bool attached = state == ServerState.AttachedRunning;
+            bool owned = state == ServerState.Starting || state == ServerState.OwnedRunning;
+            _toggleItem.Enabled = _restartItem.Enabled = !attached && state != ServerState.Stopping;
+            _toggleItem.Text = attached ? "Attached (read-only)" : owned ? "Stop Local Server" : "Start Local Server";
+        }
+
         private void EnsureServerRunning()
         {
             string existing;
@@ -263,6 +286,7 @@ namespace EveryweebTrayApp
 
         private void StartServer()
         {
+            if (_state == ServerState.AttachedRunning) return;
             StopServer();
             string pythonExe = Path.Combine(_rootDir, ".venv", "Scripts", "python.exe");
             if (!File.Exists(pythonExe))
@@ -287,7 +311,6 @@ namespace EveryweebTrayApp
 
             try
             {
-                _job = new WinJobObject();
                 var psi = new ProcessStartInfo
                 {
                     FileName = pythonExe,
@@ -306,37 +329,75 @@ namespace EveryweebTrayApp
                 var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
                 proc.OutputDataReceived += (s, e) => AppendLog(e.Data);
                 proc.ErrorDataReceived += (s, e) => AppendLog(e.Data);
-                proc.Exited += (s, e) => AppendLog("[tray] Server process exited (" + proc.ExitCode + ").");
+                proc.Exited += (s, e) =>
+                {
+                    try { AppendLog("[tray] Server process exited (" + proc.ExitCode + ")."); }
+                    catch (InvalidOperationException) { AppendLog("[tray] Server process closed."); }
+                };
 
                 proc.Start();
-                _job.Assign(proc);
+                _serverProc = proc;
+                try
+                {
+                    _job = new WinJobObject();
+                    _job.Assign(proc);
+                }
+                catch (Exception error)
+                {
+                    if (_job != null) _job.Dispose();
+                    _job = null;
+                    AppendLog("[tray] " + error.Message + " Using taskkill /T on shutdown. Check process permissions.");
+                }
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
-                _serverProc = proc;
+                SetState(ServerState.Starting);
                 _statusItem.Text = "Everyweeb — Loading GPU models...";
-                _toggleItem.Text = "Stop Local Server";
                 AppendLog("[tray] Started hidden local server (PID " + proc.Id + ").");
             }
             catch (Exception ex)
             {
+                StopServer();
+                SetState(ServerState.Failed);
                 AppendLog("[tray] Failed to start server: " + ex.Message);
                 _statusItem.Text = "Everyweeb — Start failed";
             }
         }
 
+        private void KillOwnedTree(Process proc)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "taskkill.exe"),
+                    "/F /T /PID " + proc.Id) { UseShellExecute = false, CreateNoWindow = true };
+                using (var killer = Process.Start(psi))
+                {
+                    if (!killer.WaitForExit(5000) || killer.ExitCode != 0)
+                        AppendLog("[tray] taskkill /T failed or timed out. Check for remaining child processes.");
+                }
+            }
+            catch (Exception error)
+            {
+                AppendLog("[tray] Process tree cleanup failed: " + error.Message);
+            }
+            if (!proc.HasExited) proc.Kill();
+        }
+
         private void StopServer()
         {
+            SetState(ServerState.Stopping);
             try
             {
                 if (_serverProc != null && !_serverProc.HasExited)
                 {
-                    _serverProc.Kill();
+                    if (_job == null) KillOwnedTree(_serverProc);
+                    else _job.Dispose();
                     _serverProc.WaitForExit(3000);
                 }
             }
-            catch { }
+            catch (Exception error) { AppendLog("[tray] Stop failed: " + error.Message); }
             finally
             {
+                SetState(ServerState.Offline);
                 if (_serverProc != null) { _serverProc.Dispose(); _serverProc = null; }
                 if (_job != null) { _job.Dispose(); _job = null; }
                 _isReady = false;
@@ -345,23 +406,25 @@ namespace EveryweebTrayApp
 
         private void ToggleServer()
         {
+            if (_state == ServerState.AttachedRunning) return;
             if (_serverProc != null && !_serverProc.HasExited)
             {
                 StopServer();
                 _statusItem.Text = "Everyweeb — Stopped";
-                _toggleItem.Text = "Start Local Server";
                 AppendLog("[tray] Server stopped by user.");
             }
             else
             {
-                StartServer();
+                EnsureServerRunning();
             }
         }
 
         private void RestartServer()
         {
+            if (_state == ServerState.AttachedRunning) return;
             AppendLog("[tray] Restarting local server...");
-            StartServer();
+            if (_serverProc != null && !_serverProc.HasExited) StartServer();
+            else EnsureServerRunning();
         }
 
         private void PollHealthAsync()
@@ -381,7 +444,7 @@ namespace EveryweebTrayApp
                             {
                                 bool running = _serverProc != null && !_serverProc.HasExited;
                                 _statusItem.Text = running ? "Everyweeb — Loading GPU models..." : "Everyweeb — Offline";
-                                _toggleItem.Text = running ? "Stop Local Server" : "Start Local Server";
+                                SetState(running ? ServerState.Starting : ServerState.Offline);
                                 _tray.Text = "Everyweeb — " + (running ? "Loading..." : "Offline");
                             }
                         }));
@@ -403,7 +466,8 @@ namespace EveryweebTrayApp
                 : "";
             string state = ready ? "Connected" : "Loading models";
             _statusItem.Text = "Everyweeb — " + state + vram;
-            _toggleItem.Text = "Stop Local Server";
+            SetState(_serverProc != null && !_serverProc.HasExited
+                ? ServerState.OwnedRunning : ServerState.AttachedRunning);
             string tip = "Everyweeb (" + state + vram + ")";
             _tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
 

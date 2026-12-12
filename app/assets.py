@@ -17,11 +17,12 @@ from app.profiles import (
     LLAMA_BACKENDS,
     LLAMA_RELEASE_BASE,
     LLM_CATALOG,
+    MIT_ARCHIVE_SHA256,
     MIT_REV,
     OFL_FONTS,
     VISION_ASSETS,
 )
-from app.runtime import ROOT, load_local_config, save_local_config
+from app.runtime import ROOT, load_local_config, read_json, save_local_config, write_json
 
 
 def hf_url(repo: str, revision: str, filename: str) -> str:
@@ -33,8 +34,12 @@ def sha256_file(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def download_file(url: str, target: Path, expected_sha256: str | None = None) -> Path:
+def download_file(
+    url: str, target: Path, expected_sha256: str | None = None, *, require_sha256: bool = False
+) -> Path:
     """Download a file with resume support and mandatory SHA-256 verification when provided."""
+    if require_sha256 and not expected_sha256:
+        raise RuntimeError(f"SHA-256 required for {target.name}")
     if target.is_file():
         if not expected_sha256 or sha256_file(target) == expected_sha256:
             return target
@@ -199,19 +204,42 @@ def install_llm(root: Path, model_ids: list[str]) -> None:
         download_file(hf_url(spec.repo, spec.revision, spec.filename), llm_dir / spec.filename, spec.sha256)
 
 
+def ensure_upstream_source(
+    root: Path, expected_sha256: str | None = MIT_ARCHIVE_SHA256, *, require_sha256: bool = True
+) -> Path:
+    mit_dir = root / "vendor" / "manga-image-translator"
+    receipt = mit_dir / ".everyweeb-source.json"
+    archive = root / "cache" / "downloads" / f"manga-image-translator-{MIT_REV}.zip"
+    url = f"https://codeload.github.com/zyddnys/manga-image-translator/zip/{MIT_REV}"
+    if require_sha256 and not expected_sha256:
+        raise RuntimeError("SHA-256 required for upstream source")
+    if (mit_dir / "manga_translator").is_dir():
+        if not expected_sha256:
+            return mit_dir
+        if receipt.is_file() and read_json(receipt) == {
+            "revision": MIT_REV, "url": url, "sha256": expected_sha256, "verified": True
+        }:
+            return mit_dir
+        raise RuntimeError("Upstream source receipt missing or mismatched. Move the vendor source aside and retry.")
+
+    download_file(url, archive, expected_sha256, require_sha256=require_sha256)
+    digest = expected_sha256 or sha256_file(archive)
+    safe_extract_zip(archive, mit_dir.parent)
+    extracted = mit_dir.parent / f"manga-image-translator-{MIT_REV}"
+    if not (extracted / "manga_translator").is_dir():
+        raise RuntimeError("Upstream ZIP is missing the manga_translator package")
+    write_json(extracted / receipt.name, {
+        "revision": MIT_REV, "url": url, "sha256": digest, "verified": bool(expected_sha256)
+    })
+    if mit_dir.exists():
+        shutil.rmtree(mit_dir)
+    extracted.rename(mit_dir)
+    return mit_dir
+
+
 def install_upstream_and_fonts(root: Path) -> None:
     """Fetch pinned manga-image-translator source (GPL-3.0) and Google Fonts (SIL OFL 1.1)."""
-    downloads = root / "cache" / "downloads"
-    mit_dir = root / "vendor" / "manga-image-translator"
-    if not (mit_dir / "manga_translator").is_dir():
-        archive = downloads / f"manga-image-translator-{MIT_REV}.zip"
-        download_file(f"https://codeload.github.com/zyddnys/manga-image-translator/zip/{MIT_REV}", archive)
-        safe_extract_zip(archive, mit_dir.parent)
-        extracted = mit_dir.parent / f"manga-image-translator-{MIT_REV}"
-        if mit_dir.exists():
-            shutil.rmtree(mit_dir)
-        extracted.rename(mit_dir)
-
+    ensure_upstream_source(root)
     fonts_dir = root / "fonts"
     fonts_dir.mkdir(parents=True, exist_ok=True)
     for family, remote, local in OFL_FONTS:

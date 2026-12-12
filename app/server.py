@@ -59,7 +59,7 @@ from app.lettering.typeset_en import (
     normalize_sfx,
     render_sfx_items,
 )
-from app.profiles import LLM_CATALOG, MODEL_IDS, PROFILES, HardwareProfile
+from app.profiles import LLM_CATALOG, MODEL_IDS, PROFILES, HardwareProfile, profile_names
 from app.runtime import ROOT, compact, configure_local_env, objects, read_json
 from app.vision.bubble_geometry import intersection_area, pixel_box
 from app.vision.detector import (
@@ -123,6 +123,9 @@ DEFAULT_VI_GLOSSARY = {
     "ダンジョン": "Hầm ngục",
 }
 
+# Allow long strips while limiting RGB conversions to 40 megapixels per page.
+MAX_IMAGE_PIXELS = 40_000_000
+MAX_IMAGE_DIMENSION = 65_535
 MAX_BODY = 64 * 1024 * 1024
 CACHE_SIZE = 128
 GLOSSARY_LIMIT = 48
@@ -455,7 +458,8 @@ class ResidentLlamaManager:
     ):
         self.assets_root = Path(assets_root)
         self.profile = profile
-        self.external_base_url = normalize_loopback_llm_url(external_base_url)
+        self.configured_external_url = normalize_loopback_llm_url(external_base_url)
+        self.external_base_url = self.configured_external_url
         self.external_model = (external_model or "").strip()
         self.external_api_key = (external_api_key or "").strip()
         self.process = self.client = self.model = None
@@ -498,7 +502,9 @@ class ResidentLlamaManager:
             raise ValueError("Missing loopback external LLM URL")
         client = self.external_clients.get(normalized)
         if client is None:
-            headers = {"Authorization": f"Bearer {self.external_api_key}"} if self.external_api_key else {}
+            headers = {}
+            if self.external_api_key and normalized == self.configured_external_url:
+                headers["Authorization"] = f"Bearer {self.external_api_key}"
             client = httpx.AsyncClient(
                 base_url=normalized,
                 trust_env=False,
@@ -1649,18 +1655,30 @@ class LiveEngine:
         return base64.b64encode(output.getvalue()).decode("ascii"), warnings
 
 
+class InvalidPageImage(ValueError):
+    pass
+
+
+class ImageTooLarge(InvalidPageImage):
+    pass
+
+
 def _decode_image(data: bytes) -> Image.Image:
     try:
         with Image.open(io.BytesIO(data)) as image:
+            if max(image.size) > MAX_IMAGE_DIMENSION or image.width * image.height > MAX_IMAGE_PIXELS:
+                raise ImageTooLarge(
+                    f"Image exceeds {MAX_IMAGE_DIMENSION} pixels per side or {MAX_IMAGE_PIXELS} pixels total"
+                )
             image.verify()
         with Image.open(io.BytesIO(data)) as image:
             return ImageOps.exif_transpose(image).convert("RGB")
-    except (OSError, ValueError, SyntaxError, EOFError, StructError, Image.DecompressionBombError) as error:
-        raise ValueError("Image is empty or corrupt") from error
-
-
-def _decode_and_hash(data: bytes) -> tuple[Image.Image, str]:
-    return _decode_image(data), sha256(data).hexdigest()
+    except ImageTooLarge:
+        raise
+    except Image.DecompressionBombError as error:
+        raise ImageTooLarge("Image exceeds the pixel limit") from error
+    except (OSError, ValueError, SyntaxError, EOFError, StructError) as error:
+        raise InvalidPageImage("Image is empty or corrupt") from error
 
 
 async def _page_input(request):
@@ -1790,7 +1808,7 @@ async def cors(request, handler):
 @dataclass
 class PageJob:
     key: tuple[str, str, str, str, str, str, str, str, str, str]
-    image: Image.Image
+    image: Image.Image | None
     context: list
     future: asyncio.Future
     priority: str
@@ -1816,6 +1834,8 @@ class LiveService:
         self.cache_sessions: dict[tuple, set[str]] = {}
         self.cache_generation = 0
         self.inflight: dict = {}
+        self.decode_slots = asyncio.Semaphore(2)
+        self.preparing: set[asyncio.Task] = set()
 
     async def lifecycle(self, app):
         worker = None
@@ -1830,10 +1850,26 @@ class LiveService:
                 worker.cancel()
                 with suppress(asyncio.CancelledError):
                     await worker
+            for task in self.preparing:
+                task.cancel()
+            await asyncio.gather(*self.preparing, return_exceptions=True)
             for job in self.inflight.values():
                 job.future.cancel()
             self.inflight.clear()
             await self.engine.close()
+
+    def _enqueue(self, job):
+        self.queue.put_nowait((0 if job.priority == "high" else 1, next(self.sequence), job))
+
+    async def _prepare(self, job, data):
+        try:
+            async with self.decode_slots:
+                job.image = await asyncio.to_thread(_decode_image, data)
+            self._enqueue(job)
+        except Exception as error:
+            self.inflight.pop(job.key, None)
+            job.future.set_exception(error)
+            job.future.exception()  # The requesting client may already have disconnected.
 
     async def work(self):
         while True:
@@ -1986,7 +2022,7 @@ class LiveService:
                 raise ValueError("image_hash must be a string")
             context_hash = sha256(compact(context).encode("utf-8")).hexdigest()
             glossary_hash = sha256(compact(glossary).encode("utf-8")).hexdigest()
-            image, body_sha = await asyncio.to_thread(_decode_and_hash, data)
+            body_sha = (await asyncio.to_thread(sha256, data)).hexdigest()
         except (ValueError, BadHttpMessage, AssertionError) as error:
             return web.json_response({"error": str(error) or "Invalid page request"}, status=400)
 
@@ -2017,33 +2053,37 @@ class LiveService:
                     and session_id in candidate.sessions
                 ):
                     job = candidate
-                    key = inflight_key
                     break
-        is_new = job is None
-        if is_new or (priority == "high" and job.priority == "prefetch" and not job.started):
-            if is_new:
-                future = asyncio.get_running_loop().create_future()
-                job = PageJob(
-                    key,
-                    image,
-                    context,
-                    future,
-                    priority,
-                    self.cache_generation,
-                    glossary=glossary,
-                    session_id=session_id,
-                )
-            try:
-                self.queue.put_nowait((0 if priority == "high" else 1, next(self.sequence), job))
-            except asyncio.QueueFull:
-                if is_new:
-                    return web.json_response({"error": "Server queue full"}, status=503)
-            else:
-                job.priority = priority
-                self.inflight[key] = job
-        if not is_new:
+        if job is None:
+            if len(self.preparing) + self.queue.qsize() >= self.queue.maxsize:
+                return web.json_response({"error": "Server queue full"}, status=503)
+            job = PageJob(
+                key, None, context, asyncio.get_running_loop().create_future(), priority,
+                self.cache_generation, glossary=glossary, session_id=session_id,
+            )
+            # Reserve before yielding so concurrent requests share even the decode.
+            self.inflight[key] = job
+            task = asyncio.create_task(self._prepare(job, data))
+            self.preparing.add(task)
+            task.add_done_callback(self.preparing.discard)
+        else:
             job.sessions.add(session_id)
-        result = await asyncio.shield(job.future)
+            if priority == "high" and job.priority == "prefetch" and not job.started:
+                job.priority = priority
+                if job.image is not None:
+                    try:
+                        self._enqueue(job)
+                    except asyncio.QueueFull:
+                        job.priority = "prefetch"
+        del data
+        try:
+            result = await asyncio.shield(job.future)
+        except ImageTooLarge as error:
+            return web.json_response({"error": str(error)}, status=413)
+        except InvalidPageImage as error:
+            return web.json_response({"error": str(error)}, status=400)
+        except asyncio.QueueFull:
+            return web.json_response({"error": "Server queue full"}, status=503)
         return web.json_response({**result, "cached": False})
 
 
@@ -2090,7 +2130,7 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--default-lang", choices=LANGUAGES, default="auto")
     parser.add_argument("--default-model", choices=MODEL_IDS, default="auto")
-    parser.add_argument("--profile", choices=("auto", *PROFILES.keys()), default="auto")
+    parser.add_argument("--profile", choices=profile_names(), default="auto")
     parser.add_argument("--backend", choices=("auto", "cuda-12.4", "cuda-13.5", "vulkan"), default="auto")
     parser.add_argument("--glossary", type=Path)
     parser.add_argument("--llm-url", help="Optional local loopback OpenAI-compatible URL (Ollama/LM Studio)")

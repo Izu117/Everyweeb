@@ -8,18 +8,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-CACHE = ROOT / "cache"
-MODELS = ROOT / "models"
-VISION_DIR = MODELS / "vision"
-LLM_DIR = MODELS / "llm"
-FONTS_DIR = ROOT / "fonts"
-VENDOR_DIR = ROOT / "vendor"
-RULES_DIR = ROOT / "rules"
 OUTPUT_DIR = ROOT / "output"
-LLAMA_DIR = VENDOR_DIR / "llama"
-LLAMA_SERVER = LLAMA_DIR / ("llama-server.exe" if os.name == "nt" else "llama-server")
-UPSTREAM_MIT = VENDOR_DIR / "manga-image-translator" / "manga_translator"
-LOCAL_CONFIG_PATH = ROOT / "config.local.json"
 
 
 def configure_local_env(root: Path | None = None, *, offline: bool = True) -> None:
