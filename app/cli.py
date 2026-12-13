@@ -32,6 +32,19 @@ def list_chapter_images(directory: Path) -> list[Path]:
     )
 
 
+def valid_output(path: Path, image_format: str) -> bool:
+    try:
+        with Image.open(path) as image:
+            if image.format != image_format.upper():
+                return False
+            image.verify()
+        with Image.open(path) as image:
+            image.load()
+        return True
+    except (OSError, SyntaxError, ValueError, EOFError, Image.DecompressionBombError):
+        return False
+
+
 async def translate_folder(
     input_dir: Path,
     output_dir: Path,
@@ -43,6 +56,7 @@ async def translate_folder(
     image_format: str = "png",
     quality: int = 90,
     resume: bool = False,
+    region_trace: bool = False,
     engine: LiveEngine | None = None,
     assets_root: Path | None = None,
     profile_name: str = "auto",
@@ -89,7 +103,7 @@ async def translate_folder(
     await engine.start(preload=True, language=language, model=model)
     try:
         for index, (source_path, out_path) in enumerate(pages, 1):
-            if resume and out_path.is_file() and out_path.stat().st_size > 0:
+            if resume and valid_output(out_path, image_format):
                 print(f"[{index}/{len(images)}] Skipping existing {out_path.name}", flush=True)
                 pages_summary.append({"source": source_path.name, "output": out_path.name, "skipped": True})
                 continue
@@ -107,6 +121,7 @@ async def translate_folder(
                 target_lang=target_lang,
                 image_format=image_format.upper(),
                 image_quality=quality,
+                **({"region_trace": True} if region_trace else {}),
                 glossary=glossary,
             )
             encoded = result.get("image_base64")
@@ -135,6 +150,7 @@ async def translate_folder(
                     "bubbles": len(result.get("bubbles", [])),
                     "render_warning_count": result.get("render_warning_count", 0),
                     "timings": timings,
+                    **({"regions": result["regions"]} if "regions" in result else {}),
                 }
             )
     finally:
@@ -172,6 +188,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--glossary", type=Path, help="Optional custom glossary JSON file")
     parser.add_argument("--profile", choices=profile_names(), default="auto")
     parser.add_argument("--backend", choices=("auto", "cuda-12.4", "cuda-13.5", "vulkan"), default="auto")
+    parser.add_argument("--region-trace", action="store_true", help="Include per-region diagnostics in the summary")
     parser.add_argument("--resume", action="store_true", help="Skip pages already rendered in output folder")
     parser.add_argument("--assets-root", type=Path)
     args = parser.parse_args(argv)
@@ -190,6 +207,7 @@ def main(argv: list[str] | None = None) -> None:
                 image_format=args.format,
                 quality=args.quality,
                 resume=args.resume,
+                region_trace=args.region_trace,
                 assets_root=args.assets_root,
                 profile_name=args.profile,
                 backend=args.backend,

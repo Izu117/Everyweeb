@@ -6,6 +6,7 @@ from time import perf_counter
 import cv2
 import numpy as np
 
+from app.vision.cg import border, gradient, expand_mask as _expand_colored_glow_mask
 from app.vision.bubble_geometry import intersection_area
 
 _KERNEL_3 = np.ones((3, 3), dtype=np.uint8)
@@ -275,47 +276,6 @@ def _refine_non_uniform_mask(mask):
     return cv2.dilate(closed, _KERNEL_5, iterations=1)
 
 
-def _expand_colored_glow_mask(rgb, box, mask, excluded=()):
-    """Capture thick colored outer glows around floating dialogue text."""
-    height, width = rgb.shape[:2]
-    left, top, right, bottom = _expanded_box(box, width, height, 18)
-    x0, y0, x1, y1 = box
-    area = rgb[top:bottom, left:right]
-    expanded = np.zeros(area.shape[:2], dtype=np.uint8)
-    expanded[y0 - top:y1 - top, x0 - left:x1 - left] = mask
-    inner = cv2.dilate(expanded, _KERNEL_3)
-    halo_ring = cv2.bitwise_and(cv2.dilate(expanded, _KERNEL_15), cv2.bitwise_not(inner)) > 0
-    if np.count_nonzero(halo_ring) < 24:
-        return box, mask
-    ring_rgb = area[halo_ring]
-    ring_chroma = ring_rgb.max(axis=1).astype(np.int16) - ring_rgb.min(axis=1).astype(np.int16)
-    if float(np.median(ring_chroma)) < 45.0:
-        return box, mask
-    sat_pixels = ring_rgb[ring_chroma >= 45]
-    if sat_pixels.size < 24:
-        return box, mask
-    glow_color = np.median(sat_pixels, axis=0)
-    chroma = area.max(axis=2).astype(np.int16) - area.min(axis=2).astype(np.int16)
-    dist = np.abs(area.astype(np.float32) - glow_color).max(axis=2)
-    near_text = cv2.dilate(expanded, _KERNEL_15, iterations=2) > 0
-    glow_candidates = ((chroma >= 35) & (dist <= 55.0) & near_text).astype(np.uint8)
-    if not np.any(glow_candidates):
-        return box, mask
-    _, labels = cv2.connectedComponents(
-        cv2.bitwise_or(glow_candidates, (expanded > 0).astype(np.uint8)), connectivity=8
-    )
-    seed_labels = np.unique(labels[inner > 0])
-    seed_labels = seed_labels[seed_labels != 0]
-    if not seed_labels.size:
-        return box, mask
-    connected_glow = np.isin(labels, seed_labels).astype(np.uint8) * 255
-    merged = cv2.bitwise_or(expanded, cv2.dilate(connected_glow, _KERNEL_5))
-    new_box = (left, top, right, bottom)
-    for protected in excluded:
-        _exclude_box(merged, new_box, protected)
-    return new_box, merged
-
-
 def _clusters(regions, width, height):
     nearby = [_expanded_box(box, width, height, 64) for box, _ in regions]
     pending = dict.fromkeys(range(len(regions)))
@@ -330,7 +290,7 @@ def _clusters(regions, width, height):
         yield [regions[i] for i in members]
 
 
-async def _repair_cluster(repaired, cluster, protected, lama, config, max_crop_size):
+async def _repair_cluster(repaired, cluster, protected, lama, config, max_crop_size, owners, repair_masks):
     height, width = repaired.shape[:2]
     boxes = [box for box, _ in cluster]
     bounds = tuple(bound(values) for bound, values in zip((min, min, max, max), zip(*boxes)))
@@ -350,6 +310,15 @@ async def _repair_cluster(repaired, cluster, protected, lama, config, max_crop_s
     crop = await _inpaint_crop(repaired, box, inpaint_mask, lama, config, max_crop_size)
     target = repaired[y0:y1, x0:x1]
     visible = alpha > 0
+    if repair_masks is not None:
+        # Closing can join glyphs across regions. Attribute the actual alpha
+        # support within each seed's maximum reach (4 close + 2 dilate + 3 blur).
+        for (a, b, c, d), local in cluster:
+            l, t, r, s = max(a-9, x0), max(b-9, y0), min(c+9, x1), min(d+9, y1)
+            seed = np.zeros((s-t, r-l), np.uint8)
+            seed[b-t:d-t, a-l:c-l] = local
+            support = cv2.dilate(seed, np.ones((19, 19), np.uint8)) > 0
+            repair_masks[owners[id(local)]] = ((l, t, r, s), support & visible[t-y0:s-y0, l-x0:r-x0])
     weight = alpha[visible, None]
     target[visible] = np.rint(crop[visible] * weight + target[visible] * (1.0 - weight)).astype(np.uint8)
     return True
@@ -365,6 +334,8 @@ async def redraw_hybrid(
     std_threshold=14.0,
     skip_boxes=None,
     protected_boxes=(),
+    roles=(),
+    repair_masks=None,
 ) -> tuple[np.ndarray, dict]:
     started = perf_counter()
     if max_crop_size < 128:
@@ -374,12 +345,11 @@ async def redraw_hybrid(
     if raw_mask is not None:
         raw_mask = raw_mask.astype(np.uint8, copy=False)
     skip_indices, skip_rects = _skip_regions(skip_boxes, width, height)
+    skip_indices.update(i for i, role in enumerate(roles) if role in {"title", "uncertain"})
     located = [(region, clamped_box(region, width, height)) for region in regions]
-    excluded = [
-        *protected_boxes,
-        *(box for index, (_, box) in enumerate(located) if index in skip_indices or box in skip_rects),
-    ]
-    filled, non_uniform = [], []
+    excluded = [*protected_boxes, *(box for index, (_, box) in enumerate(located)
+                                    if index in skip_indices or box in skip_rects)]
+    filled, non_uniform, owners = [], [], {}
     for index, (region, box) in enumerate(located):
         x0, y0, x1, y1 = box
         if x1 <= x0 or y1 <= y0 or index in skip_indices or box in skip_rects:
@@ -387,17 +357,25 @@ async def redraw_hybrid(
         mask = _region_mask(region, box, raw_mask)
         bubble_box = getattr(region, "bubble_box", None)
         white_fill = None
-        if bubble_box is not None:
+        if bubble_box is not None and not gradient(rgb, box):
             white_fill = _detect_solid_white_bubble(rgb, box, mask, bubble_box, std_threshold=std_threshold)
         if white_fill is not None:
             uniform = True
             box, mask, color = white_fill
         else:
             pixels = _ring_pixels(rgb, box, mask)
-            uniform = bool(pixels.size and np.std(pixels, axis=0).max() < std_threshold)
+            uniform = bool(pixels.size and np.std(pixels, axis=0).max() < std_threshold and not gradient(rgb, box))
+            if uniform and bubble_box is None:
+                # A flat ring may be the outline itself. Compare a wider perimeter.
+                outer = np.concatenate(border(rgb, box, 30))
+                if np.ptp(outer, axis=1).max() >= 12 or np.ptp(pixels, axis=1).max() >= 12:
+                    uniform = (outer.std(axis=0).max() < std_threshold
+                               and abs(np.median(outer, axis=0)-np.median(pixels, axis=0)).max() < 12)
             if uniform:
                 color = np.median(pixels, axis=0).astype(np.uint8)
                 box, mask = _uniform_fill_mask(rgb, region, box, mask, color)
+                if bubble_box is None:
+                    box, mask = _expand_colored_glow_mask(rgb, box, mask, excluded, region.lines)
         for protected in excluded:
             _exclude_box(mask, box, protected)
         selected = mask > 0
@@ -407,9 +385,12 @@ async def redraw_hybrid(
             x0, y0, x1, y1 = box
             repaired[y0:y1, x0:x1][selected] = color
             filled.append((box, selected))
+            if repair_masks is not None:
+                repair_masks[id(region)] = (box, selected)
         else:
             if bubble_box is None:
-                box, mask = _expand_colored_glow_mask(rgb, box, mask, excluded)
+                box, mask = _expand_colored_glow_mask(rgb, box, mask, excluded, region.lines)
+            owners[id(mask)] = id(region)
             non_uniform.append((box, mask))
 
     cluster_count = 0
@@ -422,7 +403,13 @@ async def redraw_hybrid(
         for (x0, y0, x1, y1), selected in filled:
             protected[y0:y1, x0:x1] |= selected
         for cluster in _clusters(non_uniform, width, height):
-            cluster_count += await _repair_cluster(repaired, cluster, protected, lama, inpainter_config, max_crop_size)
+            cluster_count += await _repair_cluster(repaired, cluster, protected, lama, inpainter_config, max_crop_size,
+                                                   owners, repair_masks)
+    if repair_masks:
+        for identity, (box, support) in repair_masks.items():
+            a, b, c, d = box
+            changed = np.any(repaired[b:d, a:c] != rgb[b:d, a:c], axis=2)
+            repair_masks[identity] = (box, support & changed)
     return repaired, {
         "bubble_fill_count": len(filled),
         "crop_lama_count": len(non_uniform),

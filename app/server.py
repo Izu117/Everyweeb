@@ -41,6 +41,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from app import __version__
+from app.disk_cache import DiskCache
+from app.vision import cg
 from app.assets import sha256_file
 from app.hardware import resolve_runtime_profile
 from app.lettering import typeset_vi as typeset
@@ -70,6 +72,7 @@ from app.vision.detector import (
     OCR48_HASH,
     BubbleDetector,
     HayaiOcrEngine,
+    interjection,
     detect_ctd_regions,
     group_regions_by_bubbles,
     load_ctd,
@@ -127,7 +130,7 @@ DEFAULT_VI_GLOSSARY = {
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_IMAGE_DIMENSION = 65_535
 MAX_BODY = 64 * 1024 * 1024
-CACHE_SIZE = 128
+PIPELINE_REVISION = "everyweeb-v3"
 GLOSSARY_LIMIT = 48
 SERVICE_KEY = web.AppKey("everyweeb_live_service")
 HIRAGANA = re.compile(r"[\u3041-\u309f]")
@@ -1154,6 +1157,8 @@ def _lettering_bubble(bubble, region, size, language):
         "id": bubble["id"],
         "text": bubble["text"],
         "kind": "dialogue",
+        **{key: bubble[key] for key in ("region_class", "fg_color", "bg_color", "outline_color", "stroke_color")
+           if key in bubble},
         "box": [value / size[index % 2] for index, value in enumerate(bubble["box"])],
         "ctd_polygon": polygon,
         "ocr": "ocr48px_zh" if language == "zh-Hans" else "hayai_ja",
@@ -1302,6 +1307,7 @@ class LiveEngine:
         glossary: dict[str, str] | None = None,
         external_llm_url: str | None = None,
         external_llm_model: str | None = None,
+        region_trace: bool = False,
     ) -> dict:
         started = perf_counter()
         chapter_glossary = _glossary({"glossary": glossary})
@@ -1322,6 +1328,9 @@ class LiveEngine:
             if box[0] < box[2] and box[1] < box[3]:
                 located.append((index, box))
 
+        traces = [{"id": f"b{i+1:03d}", "region_class": "uncertain", "reason": "unfit"}
+                  for i in range(len(regions))]
+        repair_masks, profile = {}, {"webp_encode_ms": 0.0}
         rings = {}
 
         def ring(index, box):
@@ -1381,9 +1390,12 @@ class LiveEngine:
         protected, unreadable = [], []
         page_colorfulness = _page_colorfulness(rgb) if located else 0.0
         for index, box in located:
+            trace = traces[index]
+            trace["box"] = [v / dim for v, dim in zip(box, (width, height)*2)]
             source = reads.get(index, "")
             normalized = normalize_sfx(source)
-            if not (HAN.search(normalized) or KANA.search(normalized)):
+            if not (HAN.search(normalized) or KANA.search(normalized) or interjection(source)):
+                trace["reason"] = "unreadable"
                 skip_indices.add(index)
                 unreadable.append(box)
                 continue
@@ -1398,9 +1410,13 @@ class LiveEngine:
                 page_colorfulness=page_colorfulness,
                 source_text=normalized,
             ):
+                trace.update(region_class="title", reason="protected")
                 skip_indices.add(index)
                 protected.append(_expanded_box(box, width, height, 5))
                 continue
+            role = cg.classify(regions[index], box, source, image.size, sfx=is_sfx)
+            style_info = cg.estimate(rgb, box, raw_mask)
+            trace.update(region_class=role, reason="accepted", **style_info)
             identity = f"b{index + 1:03d}"
             bubble = {
                 "id": identity,
@@ -1409,7 +1425,7 @@ class LiveEngine:
                 "text": "",
                 "vi": "",
                 "is_sfx": is_sfx,
-                "bg_color": np.median(pixels, axis=0).astype(int).tolist() if pixels.size else [255] * 3,
+                "region_class": role, **style_info,
             }
             bubbles.append(bubble)
             if not is_sfx:
@@ -1428,6 +1444,7 @@ class LiveEngine:
                 known_sfx=bool(lookup_sfx(normalized, self.sfx_candidates)),
             )
             bubble["sfx_mode"] = style
+            trace["reason"] = "sfx_" + style
             if style != "replace":
                 skip_indices.add(index)
                 protected.append(_expanded_box(box, width, height, 5))
@@ -1471,6 +1488,7 @@ class LiveEngine:
                 max_crop_size=self.profile.max_crop_size,
                 skip_boxes=skip_indices,
                 protected_boxes=protected,
+                roles=[t["region_class"] for t in traces], repair_masks=repair_masks,
             )
             if sources:
                 results = await asyncio.gather(
@@ -1536,8 +1554,12 @@ class LiveEngine:
                 raw_mask,
                 target_lang=target_lang,
                 image_format=image_format,
-                image_quality=image_quality,
+                image_quality=image_quality, repair_masks=repair_masks, profile=profile,
             )
+            typeset_ms = max(0.0, typeset_ms - profile["webp_encode_ms"])
+        for trace in traces:
+            if trace["id"] in warnings:
+                trace["reason"] = warnings[trace["id"]]
         for bubble in bubbles:
             if bubble["id"] in warnings:
                 bubble["render_warning"] = warnings[bubble["id"]]
@@ -1558,6 +1580,7 @@ class LiveEngine:
             "target_lang": target_lang,
             "model": resolved_model,
             "bubbles": bubbles,
+            **({"regions": traces} if region_trace or os.getenv("LIVE_REGION_TRACE") == "1" else {}),
             "context_out": context_out,
             "glossary_out": updated_glossary,
             "image_base64": image_base64,
@@ -1570,6 +1593,7 @@ class LiveEngine:
                 "redraw_ms": redraw_ms,
                 "translate_ms": translate_ms,
                 "typeset_ms": typeset_ms,
+                **profile,
                 "total_ms": _elapsed_ms(started),
             },
         }
@@ -1587,6 +1611,7 @@ class LiveEngine:
         target_lang: str = "en",
         image_format: str = "WEBP",
         image_quality: int = 88,
+        repair_masks=None, profile=None,
     ) -> tuple[str, dict[str, str]]:
         rendered = Image.fromarray(repaired)
         warnings: dict[str, str] = {}
@@ -1626,9 +1651,6 @@ class LiveEngine:
                     rendered, repaired, bubble, occupied, blocked, target_lang=target_lang
                 ):
                     del warnings[identity]
-            for bubble in bubbles:
-                if bubble["id"] in warnings:
-                    restore(_expanded_box(pixel_box(bubble, size), *size, 2), [*occupied, *replacements])
         for box in protected:
             restore(box)
         if sfx_items:
@@ -1644,15 +1666,53 @@ class LiveEngine:
             for bubble, _ in sfx_items:
                 if bubble["id"] in failed:
                     warnings[bubble["id"]] = "SFX did not fit"
-                    if bubble["sfx_mode"] == "replace":
-                        restore(tuple(bubble["box"]), occupied)
+        if warnings:
+            footprints = []
+            for bubble, region in [*dialogue, *sfx_items]:
+                if bubble.get("sfx_mode", "replace") != "replace":
+                    continue
+                failed = bubble["id"] in warnings
+                footprint = (repair_masks or {}).get(id(region))
+                if failed:
+                    box = _expanded_box(tuple(bubble["box"]), *size, 0 if bubble.get("is_sfx") else 2)
+                    # The lettering pass itself may have painted a partial run
+                    # beyond the redraw mask. Preserve successful ink above it.
+                    if footprint:
+                        x, y, r, b = box
+                        changed = np.any(np.asarray(rendered.crop(box)) != repaired[y:b, x:r], axis=2)
+                        footprints.append(((box, changed), True))
+                    else:
+                        restore(box, occupied)
+                elif footprint:
+                    # Failed partial strokes are not successful repair pixels.
+                    (x, y, r, b), mask = footprint
+                    intact = np.all(np.asarray(rendered.crop((x, y, r, b))) == repaired[y:b, x:r], axis=2)
+                    footprint = ((x, y, r, b), mask & intact)
+                footprints.append((footprint, failed))
+            cg.restore_masks(rendered, original, footprints, occupied)
+        started = perf_counter()
         output = io.BytesIO()
         fmt = image_format.upper()
         if fmt == "PNG":
             rendered.save(output, format="PNG", compress_level=1)
         else:
-            rendered.save(output, format="WEBP", quality=image_quality, method=1)
+            rendered.save(output, format="WEBP", quality=image_quality, method=1, lossless=bool(warnings))
+            if profile is not None:
+                profile["webp_encode_ms"] = _elapsed_ms(started)
         return base64.b64encode(output.getvalue()).decode("ascii"), warnings
+
+
+def _canonical(data):
+    image = _decode_image(data)
+    digest = sha256(f"RGB:{image.width}x{image.height}:".encode())
+    digest.update(image.tobytes())
+    return image, digest.hexdigest()
+
+
+def _entry_size(result):
+    # Base64 is ASCII. Serialize only the small metadata, once, off-loop.
+    metadata = dict(result)
+    return len(metadata.pop("image_base64", None) or "") + len(compact(metadata).encode()) + 20
 
 
 class InvalidPageImage(ValueError):
@@ -1805,42 +1865,77 @@ async def cors(request, handler):
     return response
 
 
+class ModelChanged(Exception):
+    """Retry a cache miss under the newly advertised model."""
+
+
+class NoExternalModels(ValueError):
+    """The external endpoint returned an empty model list."""
+
+
 @dataclass
 class PageJob:
-    key: tuple[str, str, str, str, str, str, str, str, str, str]
-    image: Image.Image | None
+    key: tuple[str, ...]
+    data: bytes
+    pixels: int
     context: list
     future: asyncio.Future
     priority: str
     cache_generation: int
+    image: object = None
+    canonical: str = ""
+    page_id: str = ""
+    waiters: dict = field(default_factory=dict)
+    hit: str = ""
+    lookup_ms: float = 0
     started: bool = False
     glossary: dict[str, str] = field(default_factory=dict)
     session_id: str = ""
-    sessions: set[str] = field(init=False)
+    refresh_model: bool = False
+    sessions: dict[str, dict[str, str]] = field(init=False)
 
     def __post_init__(self):
-        # An empty ID represents legacy callers that still expect cache writeback.
-        self.sessions = {self.session_id}
+        # An empty ID represents legacy callers that still expect writeback.
+        self.sessions = {self.session_id: self.glossary}
 
 
 class LiveService:
-    def __init__(self, engine, language: str, model: str, preload: bool):
+    def __init__(self, engine, language, model, preload):
         self.engine = engine
         self.language, self.model, self.preload = language, model, preload
         self.ready = False
-        self.queue: asyncio.PriorityQueue = asyncio.PriorityQueue(maxsize=24)
-        self.sequence = count()
-        self.cache: OrderedDict = OrderedDict()
-        self.cache_sessions: dict[tuple, set[str]] = {}
-        self.cache_generation = 0
-        self.inflight: dict = {}
+        self.reserve = max(1, int(os.getenv("LIVE_QUEUE_RESERVE", "1")))
+        self.queue = asyncio.PriorityQueue(maxsize=24 + self.reserve)
+        self.max_entries = max(0, int(os.getenv("LIVE_CACHE_MAX_ENTRIES", "512")))
+        self.metadata = os.getenv("LIVE_CACHE_METADATA", "1") != "0"
+        self.pipeline = os.getenv("LIVE_PIPELINE_REVISION", PIPELINE_REVISION)
+        self.disk = DiskCache(getattr(engine, "assets_root", ROOT))
+        self.aliases = OrderedDict()
+        self.resolved_models = OrderedDict()
+        self.scope_salt = os.urandom(32)
+        self.canonical = {}
+        self.pixel_keys = {}
+        self.evicted = OrderedDict()
         self.decode_slots = asyncio.Semaphore(2)
-        self.preparing: set[asyncio.Task] = set()
+        self.max_queue_pixels = int(os.getenv("LIVE_QUEUE_PIXELS", 96_000_000))
+        self.max_queue_bytes = int(os.getenv("LIVE_QUEUE_BYTES", 128 << 20))
+        self.max_cache_bytes = int(os.getenv("LIVE_CACHE_BYTES", 256 << 20))
+        self.queued_pixels = self.queued_bytes = self.cache_bytes = 0
+        self.cache_sizes = {}
+        self.sequence = count()
+        self.cache = OrderedDict()
+        self.cache_sessions: dict[tuple, dict[str, dict[str, str]]] = {}
+        self.cache_generation = 0
+        self.inflight = {}
+        self.preparing = set()
+        self.font_revision = ""
+        self.disk_writes = asyncio.Lock()
 
     async def lifecycle(self, app):
         worker = None
         try:
             await self.engine.start(self.preload, self.language, self.model)
+            self.font_revision = await asyncio.to_thread(self._font_revision)
             worker = asyncio.create_task(self.work(), name="everyweeb-gpu-worker")
             self.ready = True
             yield
@@ -1858,58 +1953,129 @@ class LiveService:
             self.inflight.clear()
             await self.engine.close()
 
-    def _enqueue(self, job):
-        self.queue.put_nowait((0 if job.priority == "high" else 1, next(self.sequence), job))
+    def _evict(self, key):
+        del self.cache[key]
+        canonical = self.canonical.pop(key)
+        pixel_key = (canonical, *key[1:])
+        if self.pixel_keys.get(pixel_key) == key:
+            self.pixel_keys.pop(pixel_key)
+        self.evicted[key] = self.cache_sessions.get(key, {}) if self.disk.enabled else {}
+        if len(self.evicted) > 1024:
+            self.evicted.popitem(last=False)
+        self.cache_bytes -= self.cache_sizes.pop(key)
+        self.cache_sessions.pop(key, None)
 
-    async def _prepare(self, job, data):
+    def remember_alias(self, body, canonical):
+        self.aliases[body] = canonical
+        if len(self.aliases) > 2048:
+            self.aliases.popitem(last=False)
+
+    def remember(self, key, canonical, result, size, sessions):
+        if size > self.max_cache_bytes:
+            return
+        if key in self.cache:
+            self._evict(key)
+        self.evicted.pop(key, None)
+        self.cache[key] = result
+        self.cache_sizes[key] = size
+        self.cache_bytes += size
+        self.remember_alias(key[0], canonical)
+        self.canonical[key] = canonical
+        self.pixel_keys[(canonical, *key[1:])] = key
+        self.cache_sessions[key] = {sid: terms for sid, terms in sessions.items() if sid}
+        while self.cache and ((self.max_entries and len(self.cache) > self.max_entries)
+                              or self.cache_bytes > self.max_cache_bytes):
+            self._evict(next(iter(self.cache)))
+
+    async def prepare(self, job):
+        started = perf_counter()
+        queued = False
         try:
             async with self.decode_slots:
-                job.image = await asyncio.to_thread(_decode_image, data)
-            self._enqueue(job)
+                image, digest = await asyncio.to_thread(_canonical, job.data)
+            job.canonical = digest
+            key = self.ram_key(job.key, digest, job.session_id, job.glossary)
+            if key is not None and job.cache_generation == self.cache_generation:
+                self.remember_alias(job.key[0], digest)
+                self.cache.move_to_end(key)
+                self.cache_sessions[key].update({sid: terms for sid, terms in job.sessions.items() if sid})
+                job.hit = "ram_hit"
+                job.future.set_result(self.cache[key])
+                return
+            if self.disk.enabled:
+                rows = await asyncio.to_thread(self.disk.safe, self.disk.lookup, [(job.key, digest, job.page_id)])
+                if rows and rows[0][0] and job.cache_generation == self.cache_generation:
+                    result, _ = rows[0][0]
+                    size = await asyncio.to_thread(_entry_size, result)
+                    if job.cache_generation == self.cache_generation and job.sessions:
+                        self.remember(job.key, digest, result, size, job.sessions)
+                    job.hit = "disk_hit"
+                    job.future.set_result(result)
+                    return
+            if job.refresh_model:
+                # Even a different byte encoding can hit the canonical pixel cache above.
+                url, previous = job.key[8:10]
+                current = await self.discover_model(url)
+                if current != previous:
+                    raise ModelChanged(current)
+            job.image = image
+            self.queue.put_nowait((0 if job.priority == "high" else 1, next(self.sequence), job))
+            queued = True
         except Exception as error:
-            self.inflight.pop(job.key, None)
             job.future.set_exception(error)
-            job.future.exception()  # The requesting client may already have disconnected.
+            job.future.exception()
+        finally:
+            job.lookup_ms = _elapsed_ms(started)
+            if not queued:
+                self.queued_pixels -= job.pixels
+                self.queued_bytes -= len(job.data)
+                identity = (job.cache_generation, job.key, job.refresh_model)
+                if self.inflight.get(identity) is job:
+                    self.inflight.pop(identity)
 
     async def work(self):
         while True:
             _, _, job = await self.queue.get()
             try:
-                if job.started or job.future.done():
+                if job.started:
                     continue
                 job.started = True
-                _, _, _, language, mode, model, sfx_mode, target_lang, llm_url, llm_model = job.key
-                extra = {"external_llm_url": llm_url, "external_llm_model": llm_model} if llm_url else {}
+                self.queued_pixels -= job.pixels
+                self.queued_bytes -= len(job.data)
+                # Promotion may leave a second queue entry pointing at this job.
+                job.data = b""
+                image, job.image = job.image, None
+                if job.future.done() or not any(t is not None and not t.is_closing() for t in job.waiters.values()):
+                    job.future.cancel()
+                    continue
+                _, _, _, language, mode, model, sfx_mode, target_lang, url, external, _, _ = job.key
                 result = await self.engine.translate_page(
-                    job.image,
-                    language,
-                    mode,
-                    model,
-                    job.context,
-                    sfx_mode=sfx_mode,
-                    target_lang=target_lang,
+                    image, language, mode, model, job.context, sfx_mode=sfx_mode, target_lang=target_lang,
                     glossary=job.glossary,
-                    **extra,
+                    **({"external_llm_url": url, "external_llm_model": external} if url else {}),
                 )
                 result = {**result, "target_lang": target_lang}
+                size = await asyncio.to_thread(_entry_size, result)
                 if job.cache_generation == self.cache_generation and job.sessions:
-                    self.cache[job.key] = result
-                    sessions = job.sessions - {""}
-                    if sessions:
-                        self.cache_sessions.setdefault(job.key, set()).update(sessions)
-                    if len(self.cache) > CACHE_SIZE:
-                        evicted_key, _ = self.cache.popitem(last=False)
-                        self.cache_sessions.pop(evicted_key, None)
+                    self.remember(job.key, job.canonical, result, size, job.sessions)
+                    if self.disk.enabled:
+                        async with self.disk_writes:
+                            if job.cache_generation == self.cache_generation and job.sessions:
+                                await asyncio.to_thread(self.disk.safe, self.disk.put, job.key, job.canonical,
+                                                        job.page_id, result)
                 job.future.set_result(result)
             except asyncio.CancelledError:
                 job.future.cancel()
                 raise
             except Exception as error:
                 job.future.set_exception(error)
+                # All HTTP waiters may have disconnected while the job ran.
                 job.future.exception()
             finally:
-                if job.future.done() and self.inflight.get(job.key) is job:
-                    self.inflight.pop(job.key, None)
+                image = None
+                identity = (job.cache_generation, job.key, job.refresh_model)
+                if job.future.done() and self.inflight.get(identity) is job:
+                    self.inflight.pop(identity)
                 self.queue.task_done()
 
     async def health(self, request):
@@ -1935,6 +2101,7 @@ class LiveService:
                 "target_languages": list(TARGET_LANGUAGES),
                 "external_llm_url": getattr(llama, "external_base_url", "") or "",
                 "external_llm_model": getattr(llama, "external_model", "") or "",
+                "cache_scope": self.cache_scope(),
                 "vram_used_mb": used,
                 "vram_total_mb": total,
                 "cache_entries": len(self.cache),
@@ -1970,6 +2137,7 @@ class LiveService:
 
     async def clear_cache(self, request):
         session_id = ""
+        include_disk = False
         if request.can_read_body and request.content_type == "application/json":
             try:
                 body = await request.text()
@@ -1978,113 +2146,346 @@ class LiveService:
                     if not isinstance(fields, dict):
                         raise ValueError("Expected a JSON object")
                     session_id = _session_id(fields)
+                    include_disk = fields.get("include_disk") is True
             except ValueError as error:
                 return web.json_response({"error": str(error)}, status=400)
 
+        if session_id and include_disk:
+            return web.json_response({"error": "Disk clear requires a global request"}, status=400)
         if session_id:
             cleared = 0
             for key, sessions in list(self.cache_sessions.items()):
                 if session_id in sessions:
-                    sessions.remove(session_id)
+                    del sessions[session_id]
                     if not sessions:
-                        del self.cache[key]
-                        del self.cache_sessions[key]
+                        self._evict(key)
                         cleared += 1
+            for sessions in self.evicted.values():
+                sessions.pop(session_id, None)
             for job in self.inflight.values():
-                job.sessions.discard(session_id)
+                job.sessions.pop(session_id, None)
             return web.json_response({"status": "ok", "cleared": cleared, "session_id": session_id})
 
         cleared = len(self.cache)
         self.cache_generation += 1
         self.cache.clear()
+        self.aliases.clear()
+        self.canonical.clear()
+        self.pixel_keys.clear()
+        self.evicted.clear()
+        self.cache_sizes.clear()
+        self.cache_bytes = 0
         self.cache_sessions.clear()
+        if include_disk and self.disk.enabled:
+            async with self.disk_writes:
+                await asyncio.to_thread(self.disk.clear)
         return web.json_response({"status": "ok", "cleared": cleared})
 
-    async def translate(self, request):
+    def _font_revision(self):
+        root = getattr(self.engine, "assets_root", ROOT)
+        paths = {typeset.active_dialogue_font(root, target_lang=lang) for lang in TARGET_LANGUAGES}
+        paths.update((typeset.SECONDARY_DIALOGUE_FONT, typeset.SFX_DISPLAY_FONT, typeset.SYMBOL_FALLBACK, "Nunito.ttf"))
+        return sha256(compact([(name, sha256_file(root / "fonts" / name)) for name in sorted(paths)
+                               if (root / "fonts" / name).is_file()]).encode()).hexdigest()
+
+    def cache_scope(self):
+        llama = getattr(self.engine, "llama", None)
+        values = [getattr(llama, name, "") for name in
+                  ("external_api_key", "external_base_url", "external_model")]
+        values.extend([getattr(self.engine, "custom_glossary", {}), self.pipeline, self.font_revision])
+        return sha256(self.scope_salt + compact(values).encode()).hexdigest()[:32]
+
+    async def scope(self, request):
+        return web.json_response({"cache_scope": self.cache_scope()}, headers={"Cache-Control": "no-store"})
+
+    async def discover_model(self, url):
         try:
-            data, fields = await _page_input(request)
-            language = _field(fields, "language", LANGUAGES, self.language)
-            mode = _field(fields, "mode", MODES, "web_redraw")
-            sfx_mode = _field(fields, "sfx_mode", SFX_MODES, "replace")
-            model = _field(fields, "model", MODEL_IDS, self.model)
-            target_lang = _field(fields, "target_lang", TARGET_LANGUAGES, "en")
+            available = await self.engine.llama.list_external_models(url)
+        except (httpx.HTTPError, RuntimeError, ConnectionError) as exc:
+            raise web.HTTPBadGateway(reason="Cannot resolve local LLM model") from exc
+        if not available:
+            raise NoExternalModels("No external models available")
+        return available[0]
+
+    async def settings(self, fields, discovered=None):
+        llama = getattr(self.engine, "llama", None)
+        url = normalize_loopback_llm_url(fields.get("llm_url")) or getattr(llama, "external_base_url", "")
+        external = fields.get("llm_model", "")
+        if not isinstance(external, str):
+            raise ValueError("llm_model must be a string")
+        external = external.strip()[:128] or getattr(llama, "external_model", "")
+        hint = None
+        refresh = False
+        if url and not external and hasattr(llama, "list_external_models"):
+            hint = (url, self.cache_scope())
+            external = discovered or self.resolved_models.get(hint)
+            refresh = bool(external and not discovered)
+            if not external:
+                external = await self.discover_model(url)
+        model = resolve_model(_field(fields, "model", MODEL_IDS, self.model),
+                              getattr(self.engine, "profile", PROFILES["rtx_8gb"]),
+                              getattr(self.engine, "assets_root", ROOT))
+        fingerprint = sha256(compact([getattr(llama, "external_api_key", "") if url else "",
+                                      getattr(self.engine, "custom_glossary", {}),
+                                      self.font_revision, os.getenv("LIVE_REGION_TRACE", "0")]).encode()).hexdigest()
+        settings = (_field(fields, "language", LANGUAGES, self.language),
+                _field(fields, "mode", MODES, "web_redraw"),
+                model,
+                _field(fields, "sfx_mode", SFX_MODES, "replace"),
+                _field(fields, "target_lang", TARGET_LANGUAGES, "en"), url, external, fingerprint, self.pipeline)
+        return settings, hint, refresh
+
+    @staticmethod
+    def revisions(context, glossary):
+        return (sha256(compact(context).encode()).hexdigest(),
+                sha256(compact(dict(sorted(glossary.items()))).encode()).hexdigest())
+
+    async def check(self, request):
+        try:
+            payload = await request.json()
+            if isinstance(payload, list):
+                payload = {"pages": payload}
+            if not isinstance(payload, dict):
+                raise ValueError("Expected pages")
+            pages = payload.get("pages", payload.get("entries"))
+            if not isinstance(pages, list) or len(pages) > 1024:
+                raise ValueError("Expected up to 1024 pages")
+            fields = {**payload, **payload.get("settings", {})}
+            settings, _, _ = await self.settings(fields)
+            context, glossary = self.revisions(_context(fields), _glossary(fields))
+            entries, missing, queries = [], [], []
+            for page in pages:
+                if not isinstance(page, dict):
+                    raise ValueError("Expected page object")
+                body = page.get("body_sha", "")
+                pixels = page.get("canonical_pixel_hash", "")
+                page_id = page.get("page_id", "")
+                if not isinstance(page_id, str) or len(page_id) > 4096:
+                    raise ValueError("Invalid page_id")
+                if not body and not (page_id and pixels):
+                    raise ValueError("Expected body_sha or page_id and canonical_pixel_hash")
+                revision = page.get("context_hash", context), page.get("glossary_revision", glossary)
+                if not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in (body or pixels, *revision)):
+                    raise ValueError("Invalid SHA-256")
+                if body:
+                    pixels = ""
+                key = (body, *revision, *settings)
+                entry = {"page_id": page.get("page_id", ""), "body_sha": body,
+                         "ready": self.ram_key(key, pixels, "", {}) is not None}
+                entries.append(entry)
+                if not entry["ready"]:
+                    missing.append(entry)
+                    queries.append((key, pixels, page_id))
+            if queries and self.disk.enabled:
+                hits = await asyncio.to_thread(self.disk.safe, self.disk.lookup, queries, True)
+                for item, (hit, _) in zip(missing, hits or []):
+                    item["ready"] = bool(hit)
+            return web.json_response({"pages": entries, "ready": sum(e["ready"] for e in entries),
+                                      "cache_scope": self.cache_scope()})
+        except (ValueError, TypeError) as error:
+            return web.json_response({"error": str(error)}, status=400)
+
+    def ram_key(self, key, canonical, session, glossary):
+        if key in self.cache:
+            return key
+        canonical = canonical or self.aliases.get(key[0])
+        exact = self.pixel_keys.get((canonical, *key[1:]))
+        if exact in self.cache:
+            return exact
+        if session:
+            for candidate in reversed(self.cache):
+                same = self.canonical[candidate] == canonical if canonical else candidate[0] == key[0]
+                terms = self.cache_sessions[candidate].get(session)
+                if same and candidate[3:] == key[3:] and terms is not None and terms.items() <= glossary.items():
+                    return candidate
+        return None
+
+    async def translate(self, request, *, retry=None):
+        try:
+            if retry is None:
+                data, fields = await _page_input(request)
+                discovered = None
+            else:
+                data, fields, discovered = retry
+                retry = None
+            scope = self.cache_scope()
+            settings, hint, refresh = await self.settings(fields, discovered)
             priority = _field(fields, "priority", ("high", "prefetch"), "high")
-            context = _context(fields)
-            glossary = _glossary(fields)
-            session_id = _session_id(fields)
-            llm_url = normalize_loopback_llm_url(fields.get("llm_url"))
-            raw_llm_model = fields.get("llm_model", "")
-            if not isinstance(raw_llm_model, str):
-                raise ValueError("llm_model must be a string")
-            llm_model = raw_llm_model.strip()[:128]
-            image_hash = fields.get("image_hash", "")
-            if not isinstance(image_hash, str):
+            context, glossary = _context(fields), _glossary(fields)
+            session = _session_id(fields)
+            page_id = fields.get("page_id", "")
+            if not isinstance(page_id, str) or len(page_id) > 4096:
+                raise ValueError("Invalid page_id")
+            if not isinstance(fields.get("image_hash", ""), str):
                 raise ValueError("image_hash must be a string")
-            context_hash = sha256(compact(context).encode("utf-8")).hexdigest()
-            glossary_hash = sha256(compact(glossary).encode("utf-8")).hexdigest()
-            body_sha = (await asyncio.to_thread(sha256, data)).hexdigest()
+            omit = (str(fields.get("precache_only")).lower() in ("1", "true")
+                    or str(fields.get("return_image")).lower() in ("0", "false"))
+            started = perf_counter()
+            body = (await asyncio.to_thread(sha256, data)).hexdigest()
         except (ValueError, BadHttpMessage, AssertionError) as error:
             return web.json_response({"error": str(error) or "Invalid page request"}, status=400)
 
-        key = (body_sha, context_hash, glossary_hash, language, mode, model, sfx_mode, target_lang, llm_url, llm_model)
-        if key in self.cache:
-            self.cache.move_to_end(key)
-            if session_id:
-                self.cache_sessions.setdefault(key, set()).add(session_id)
-            return web.json_response({**self.cache[key], "cached": True})
-        if session_id:
-            # Within the same tab session, reuse a pre-translated page even if chapter glossary/context grew.
-            match_tail = (language, mode, model, sfx_mode, target_lang, llm_url, llm_model)
-            for cached_key in reversed(self.cache):
-                if (
-                    cached_key[0] == body_sha
-                    and cached_key[3:] == match_tail
-                    and session_id in self.cache_sessions.get(cached_key, ())
-                ):
-                    self.cache.move_to_end(cached_key)
-                    return web.json_response({**self.cache[cached_key], "cached": True})
-        job = self.inflight.get(key)
-        if job is None and session_id:
-            match_tail = (language, mode, model, sfx_mode, target_lang, llm_url, llm_model)
-            for inflight_key, candidate in self.inflight.items():
-                if (
-                    inflight_key[0] == body_sha
-                    and inflight_key[3:] == match_tail
-                    and session_id in candidate.sessions
-                ):
-                    job = candidate
+        key = (body, *self.revisions(context, glossary), *settings)
+        reason = "ram_evicted" if key in self.evicted else "never_prefetched"
+        if not self.disk.enabled and key not in self.cache and key not in self.evicted:
+            for prior in reversed(self.cache):
+                if prior[0] == body:
+                    reason = "glossary_revision" if prior[2] != key[2] else "different_settings"
                     break
-        if job is None:
-            if len(self.preparing) + self.queue.qsize() >= self.queue.maxsize:
+        canonical = ""
+        generation = self.cache_generation
+
+        def respond(result, status, resident_key, elapsed):
+            # Keep the selection after RAM eviction so disk hits need no discovery.
+            if hint and resident_key in self.cache and generation == self.cache_generation:
+                self.resolved_models[hint] = settings[6]
+                self.resolved_models.move_to_end(hint)
+                if len(self.resolved_models) > 128:
+                    self.resolved_models.popitem(last=False)
+            output = dict(result, cached=status in ("ram_hit", "disk_hit"), cache_scope=scope)
+            if omit:
+                output.pop("image_base64", None)
+            timings = dict(result.get("timings", {}))
+            if self.metadata:
+                timings.setdefault("webp_encode_ms", 0.0)
+                timings["cache_lookup_ms"] = elapsed
+                output.update(cache_status=status, cache_lookup_ms=elapsed, page_id=page_id,
+                              cache_miss_reason="none" if output["cached"] else
+                              ("inflight_wait" if status == "inflight_hit" else reason),
+                              canonical_pixel_hash=self.aliases.get(body) or canonical,
+                              body_sha=body, cache_body_sha=resident_key[0], context_hash=resident_key[1],
+                              glossary_revision=resident_key[2], pipeline_revision=self.pipeline)
+            else:
+                timings.pop("webp_encode_ms", None)
+            if timings:
+                output["timings"] = timings
+            return web.json_response(output)
+
+        def ram_hit():
+            resident = self.ram_key(key, canonical, session, glossary)
+            if resident is not None:
+                if canonical and resident[0] != body:
+                    self.remember_alias(body, canonical)
+                self.cache.move_to_end(resident)
+                if session:
+                    self.cache_sessions[resident][session] = glossary
+                return respond(self.cache[resident], "ram_hit", resident, _elapsed_ms(started))
+
+        def pending():
+            # A pinned model must never follow an automatic job to another model.
+            job = self.inflight.get((self.cache_generation, key, refresh))
+            if job and job.sessions:
+                return job
+            for (epoch, other, automatic), candidate in self.inflight.items():
+                if automatic != refresh:
+                    continue
+                if not candidate.sessions or epoch != self.cache_generation or other[3:] != key[3:]:
+                    continue
+                if other[0] != body and (not canonical or candidate.canonical != canonical):
+                    continue
+                terms = candidate.sessions.get(session)
+                if other[1:3] == key[1:3] or (session and terms is not None and terms.items() <= glossary.items()):
+                    return candidate
+
+        hit = ram_hit()
+        if hit is not None:
+            return hit
+        job = pending()
+        if not job and self.disk.enabled:
+            disk_key = key
+            if session:
+                # Preserve the same per-tab context-growth rule across RAM eviction.
+                for prior in reversed(self.evicted):
+                    terms = self.evicted[prior].get(session)
+                    if (prior[0] == body and prior[3:] == settings and terms is not None
+                            and terms.items() <= glossary.items()):
+                        disk_key = prior
+                        break
+            rows = await asyncio.to_thread(self.disk.safe, self.disk.lookup, [(disk_key, canonical, page_id)])
+            disk_hit, why = rows[0] if rows else (None, "disk_missing")
+            if disk_hit and generation == self.cache_generation:
+                result, digest = disk_hit
+                size = await asyncio.to_thread(_entry_size, result)
+                if generation == self.cache_generation:
+                    sessions = {**self.evicted.get(disk_key, {}), session: glossary}
+                    canonical = digest
+                    self.remember(disk_key, digest, result, size, sessions)
+                    return respond(result, "disk_hit", disk_key, _elapsed_ms(started))
+            if why != "never_prefetched":
+                reason = why
+
+        hit = ram_hit()
+        if hit is not None:
+            return hit
+        job = pending()
+        is_new = job is None
+        if is_new:
+            try:
+                with Image.open(io.BytesIO(data)) as header:
+                    pixels = header.width * header.height
+                    if max(header.size) > MAX_IMAGE_DIMENSION or pixels > MAX_IMAGE_PIXELS:
+                        raise Image.DecompressionBombError()
+            except Image.DecompressionBombError:
+                return web.json_response({"error": "Image exceeds allowed pixels"}, status=413)
+            except (OSError, ValueError, SyntaxError, EOFError, StructError):
+                return web.json_response({"error": "Image is empty or corrupt"}, status=400)
+            waiting = self.queue.qsize() + sum(not task.done() for task in self.preparing)
+            if (waiting >= self.queue.maxsize or (priority == "prefetch" and waiting >= 24)
+                    or self.queued_bytes + len(data) > self.max_queue_bytes
+                    or self.queued_pixels + pixels > self.max_queue_pixels):
+                # A different lossless encoding may still be resident. Probe under
+                # a decode slot without retaining another queued image.
+                if pixels <= self.max_queue_pixels and (self.cache or self.disk.enabled):
+                    try:
+                        async with self.decode_slots:
+                            decoded, canonical = await asyncio.to_thread(_canonical, data)
+                            del decoded
+                    except InvalidPageImage as error:
+                        return web.json_response({"error": str(error)}, status=400)
+                    hit = ram_hit()
+                    if hit is not None:
+                        return hit
+                    if self.disk.enabled:
+                        rows = await asyncio.to_thread(self.disk.safe, self.disk.lookup, [(key, canonical, page_id)])
+                        if rows and rows[0][0] and generation == self.cache_generation:
+                            return respond(rows[0][0][0], "disk_hit", key, _elapsed_ms(started))
                 return web.json_response({"error": "Server queue full"}, status=503)
-            job = PageJob(
-                key, None, context, asyncio.get_running_loop().create_future(), priority,
-                self.cache_generation, glossary=glossary, session_id=session_id,
-            )
-            # Reserve before yielding so concurrent requests share even the decode.
-            self.inflight[key] = job
-            task = asyncio.create_task(self._prepare(job, data))
+            job = PageJob(key, data, pixels, context, asyncio.get_running_loop().create_future(),
+                          priority, self.cache_generation, canonical=canonical,
+                          page_id=page_id, glossary=glossary, session_id=session, refresh_model=refresh)
+            self.queued_pixels += pixels
+            self.queued_bytes += len(data)
+            self.inflight[(job.cache_generation, key, refresh)] = job
+        else:
+            job.sessions[session] = glossary
+        if is_new:
+            task = asyncio.create_task(self.prepare(job))
             self.preparing.add(task)
             task.add_done_callback(self.preparing.discard)
-        else:
-            job.sessions.add(session_id)
-            if priority == "high" and job.priority == "prefetch" and not job.started:
-                job.priority = priority
-                if job.image is not None:
-                    try:
-                        self._enqueue(job)
-                    except asyncio.QueueFull:
-                        job.priority = "prefetch"
-        del data
+        elif priority == "high" and job.priority == "prefetch" and not job.started:
+            job.priority = priority
+            if job.image is not None:
+                with suppress(asyncio.QueueFull):
+                    self.queue.put_nowait((0, next(self.sequence), job))
+        lookup = _elapsed_ms(started)
+        job.waiters[id(request)] = getattr(request, "transport", None)
+        if not job.refresh_model:
+            data = fields = None
         try:
             result = await asyncio.shield(job.future)
+        except ModelChanged as changed:
+            # Retry both cache tiers with the new identity before rendering.
+            return await self.translate(request, retry=(data, fields, changed.args[0]))
         except ImageTooLarge as error:
             return web.json_response({"error": str(error)}, status=413)
-        except InvalidPageImage as error:
-            return web.json_response({"error": str(error)}, status=400)
         except asyncio.QueueFull:
             return web.json_response({"error": "Server queue full"}, status=503)
-        return web.json_response({**result, "cached": False})
+        except (InvalidPageImage, NoExternalModels) as error:
+            return web.json_response({"error": str(error)}, status=400)
+        finally:
+            job.waiters.pop(id(request), None)
+        canonical = job.canonical
+        return respond(result, job.hit or ("miss" if is_new else "inflight_hit"), job.key, lookup + job.lookup_ms)
 
 
 def create_app(
@@ -2118,7 +2519,9 @@ def create_app(
     app.cleanup_ctx.append(service.lifecycle)
     app.router.add_get("/", service.dashboard)
     app.router.add_get("/health", service.health)
+    app.router.add_get("/cache/scope", service.scope)
     app.router.add_get("/v1/external-models", service.external_models)
+    app.router.add_post("/cache/check", service.check)
     app.router.add_post("/v1/cache/clear", service.clear_cache)
     app.router.add_post("/v1/translate-page", service.translate)
     return app

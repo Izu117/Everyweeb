@@ -4,7 +4,7 @@ import base64
 import io
 import json
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tests.workspace_temp import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock
@@ -38,6 +38,18 @@ class FolderCliTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(name, str(error.exception))
             engine.start.assert_not_awaited()
             self.assertFalse((root / "out").exists())
+
+    def test_resume_requires_decodable_matching_format(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "page.png"
+            for fmt in ("PNG", "WEBP"):
+                Image.new("RGB", (32, 32), "red").save(path, fmt)
+                self.assertTrue(cli.valid_output(path, fmt))
+                self.assertFalse(cli.valid_output(path, "PNG" if fmt == "WEBP" else "WEBP"))
+                path.write_bytes(path.read_bytes()[:32])
+                self.assertFalse(cli.valid_output(path, fmt))
+            path.write_bytes(b"corrupt")
+            self.assertFalse(cli.valid_output(path, "PNG"))
 
     def test_natural_numeric_ordering(self):
         with TemporaryDirectory() as tmp:

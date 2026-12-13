@@ -132,6 +132,9 @@ class RedrawTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ServerAndLlamaTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict("os.environ", LIVE_DISK_CACHE_ENABLED="0"))
+
     def test_llama_command_adapts_to_gtx_pascal_vs_rtx_high(self):
         pascal_mgr = server.ResidentLlamaManager(Path("root"), PROFILES["gtx_pascal"])
         pascal_cmd = pascal_mgr.build_command(Path("llama-server.exe"), "qwen3_4b", Path("model.gguf"), 9001, "k")

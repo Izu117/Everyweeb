@@ -1,4 +1,5 @@
 {
+  "statsDynamicCanvas": { "message": "Canvas động · chỉ thấy trang hiện tại" },
   "extName": { "message": "Everyweeb — Dịch Truyện Cục Bộ" },
   "extDesc": { "message": "Dịch manga Nhật và Trung trực tiếp trên trình duyệt, xử lý 100% tại máy bằng GPU NVIDIA." },
   "popupTitle": { "message": "Everyweeb" },

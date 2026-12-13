@@ -1,7 +1,38 @@
-// Read-only MAIN-world helper: exposes full chapter image URLs from JS-driven
+// MAIN-world helper: exposes full chapter image URLs from JS-driven
 // single-page gallery readers to content.js without eval or extra permissions.
 
 (() => {
+  // Only signal paint activity, never expose canvas pixels to page scripts.
+  if (window !== window.top) {
+    try { void window.top.document; } catch { return; }
+  }
+  const dirty = new WeakSet();
+  function watch(proto, names) {
+    for (const name of names) {
+      const draw = proto?.[name];
+      if (typeof draw !== "function") continue;
+      try {
+        proto[name] = function (...args) {
+          const result = Reflect.apply(draw, this, args);
+          const canvas = this.canvas;
+          if (canvas?.isConnected && canvas.width >= 200 && !dirty.has(canvas)) {
+            dirty.add(canvas);
+            requestAnimationFrame(() => {
+              dirty.delete(canvas);
+              canvas.dispatchEvent(new Event("everyweeb-paint"));
+            });
+          }
+          return result;
+        };
+      } catch { /* Frozen prototype. Navigation signals still work. */ }
+    }
+  }
+  watch(window.CanvasRenderingContext2D?.prototype, ["drawImage", "putImageData", "clearRect", "fillRect", "fillText"]);
+  watch(window.ImageBitmapRenderingContext?.prototype, ["transferFromImageBitmap"]);
+  for (const gl of [window.WebGLRenderingContext, window.WebGL2RenderingContext])
+    watch(gl?.prototype, ["drawArrays", "drawElements"]);
+  if (window !== window.top) return;
+
   const REQ_TYPE = "EVERYWEEB_CHAPTER_URLS_REQ";
   const RES_TYPE = "EVERYWEEB_CHAPTER_URLS_RES";
 

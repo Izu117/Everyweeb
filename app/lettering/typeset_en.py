@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
+from app.vision import cg
 from app.lettering import typeset_vi as typeset
 from app.vision.bubble_geometry import intersection_area, pixel_box
 
@@ -375,7 +376,7 @@ def _fit_english(text, family, rect, mask, stroke, baseline, solid):
 
 def letter_english_page(image, plate, bubbles, protected=(), *, target_lang: str = "en"):
     baseline = _page_baseline(image.size)
-    family = typeset.active_dialogue_font(target_lang=target_lang)
+    default_family = typeset.active_dialogue_font(target_lang=target_lang)
     draw = ImageDraw.Draw(image)
     occupied = list(protected)
     fallbacks = []
@@ -392,12 +393,10 @@ def letter_english_page(image, plate, bubbles, protected=(), *, target_lang: str
             if not text or HAN.search(text) or KANA.search(text):
                 bubble["render_warning"] = "invalid translation"
                 continue
-            text = "".join(
-                char
-                if char.isspace() or typeset.font_for(char, "dialogue", family=family)
-                else sanitize_for_lettering(char, family, typeset.SYMBOL_FALLBACK)
-                for char in text
-            )
+            family = typeset.font_for(text, bubble.get("region_class", "dialogue"), family=default_family)
+            if not family:
+                bubble["render_warning"] = "font missing glyphs"
+                continue
             layout = _fit_english(
                 text,
                 family,
@@ -411,9 +410,11 @@ def letter_english_page(image, plate, bubbles, protected=(), *, target_lang: str
                 bubble["render_warning"] = "text did not fit"
                 fallbacks.append((bubble, text, surface))
                 continue
-            layout.update(ink=typeset.INK, rendered=True, box=rect, container=surface)
-            for (line, x, y), ink in zip(layout["runs"], layout["ink_boxes"]):
-                typeset.paint_line(image, draw, line, x, y, ink, layout)
+            layout.update(rendered=True, box=rect, container=surface)
+            typeset.apply_style(layout, bubble, surface)
+            if not typeset.paint_layout(image, draw, layout):
+                bubble["render_warning"] = "paint failed"
+                continue
             occupied.extend(layout["ink_boxes"])
             bubble["layout"] = layout
     for bubble, text, surface in fallbacks:
@@ -484,7 +485,10 @@ def _hyphenate(text, family, rect, size, ratio, halo, width=None):
 
 def fit_live_fallback(image, plate, bubble, occupied, protected=(), *, target_lang: str = "en"):
     family = typeset.active_dialogue_font(target_lang=target_lang)
-    text = sanitize_for_lettering(bubble["text"], family, typeset.SYMBOL_FALLBACK).strip()
+    text = bubble["text"].strip()
+    family = typeset.font_for(text, bubble.get("region_class", "dialogue"), family=family)
+    if not family:
+        return False
     if not text:
         return False
     prior = bubble.get("layout", {})
@@ -551,9 +555,10 @@ def fit_live_fallback(image, plate, bubble, occupied, protected=(), *, target_la
     if best is None:
         return False
     draw = ImageDraw.Draw(image)
-    best.update(ink=typeset.INK, rendered=True, container=prior.get("container", "artwork"))
-    for (line, x, y), ink_box in zip(best["runs"], best["ink_boxes"]):
-        typeset.paint_line(image, draw, line, x, y, ink_box, best)
+    best.update(rendered=True, container=prior.get("container", "artwork"))
+    typeset.apply_style(best, bubble, best["container"])
+    if not typeset.paint_layout(image, draw, best):
+        return False
     occupied.extend(best["ink_boxes"])
     bubble["layout"] = best
     bubble.pop("render_warning", None)
@@ -639,8 +644,14 @@ def render_sfx_items(rendered, original, raw_mask, items, occupied, protected=()
         replace = bubble["sfx_mode"] == "replace"
         family = typeset.SFX_DISPLAY_FONT if replace else typeset.SFX_NOTE_FONT
         text = format_english_dialogue(bubble["text"]) if target_lang == "en" else bubble["text"]
-        label = sanitize_for_lettering(text, family, typeset.SYMBOL_FALLBACK).strip()
+        label = text.strip()
+        family = typeset.font_for(label, "sfx" if replace else "dialogue", family=family)
+        if not family or not label:
+            failed.add(bubble["id"])
+            continue
         colors = _sfx_colors(original, raw_mask, box) if replace else (typeset.INK, "#FFFFFF")
+        if replace and bubble.get("bg_color"):
+            colors = tuple(tuple(c) for c in cg.palette(bubble, "sfx"))
         angle = _sfx_angle(region) if replace else 0
         low, high = (round(14 * scale), round(44 * scale)) if replace else (11, 15)
         width, height = rendered.size

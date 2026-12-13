@@ -127,10 +127,11 @@ async function refreshStats() {
     $("page-stats").textContent = t("statsReload");
     return;
   }
-  const { detected, chapterTotal, chapterTranslated, translated, pending, errors } = response.stats;
+  const { detected, chapterTotal, chapterTranslated, dynamicCanvas, pending, errors } = response.stats;
   const totalPages = Math.max(detected || 0, chapterTotal || 0);
-  const donePages = totalPages > detected ? Math.max(translated || 0, chapterTranslated || 0) : translated || 0;
+  const donePages = chapterTranslated || 0;
   const parts = [t("statsDetected", [totalPages]), t("statsTranslated", [donePages])];
+  if (dynamicCanvas) parts.push(t("statsDynamicCanvas"));
   if (pending) parts.push(t("statsPending", [pending]));
   if (errors) parts.push(t("statsErrors", [errors]));
   $("page-stats").textContent = parts.join(" · ");

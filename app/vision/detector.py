@@ -350,6 +350,41 @@ def group_regions_by_bubbles(ctd_regions, detections, width, height):
     return sort_manga_regions(regions, height)
 
 
+def interjection(text):
+    return bool(re.fullmatch(r"(?i:ah|oh|eh|ha|uh)[!?！？」…]+", text))
+
+
+def normalize_read(value):
+    score = None
+    if isinstance(value, dict):
+        score = value.get("confidence", value.get("rec_score", value.get("score")))
+        value = value.get("text", value.get("rec_text"))
+    elif isinstance(value, tuple):
+        if len(value) != 2:
+            return ""
+        value, score = value
+    if not isinstance(value, str):
+        return ""
+    try:
+        if score is not None and not .82 <= float(score) <= 1:
+            return ""
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    text = _CJK_SPACE.sub("", unicodedata.normalize("NFKC", value)).strip()
+    return text if interjection(text) or re.search(r"[々ぁ-ヿ㐀-鿿]", text) else ""
+
+
+def contrast_crops(crop):
+    from PIL import Image
+    gray = np.asarray(crop.convert("L"))
+    color = np.asarray(crop.convert("RGB"))
+    if np.ptp(color, axis=2).mean() < 10 and np.median(gray) >= 205:
+        return
+    enhanced = cv2.createCLAHE(clipLimit=2, tileGridSize=(4, 4)).apply(gray)
+    for pixels in (enhanced, 255-enhanced):
+        yield Image.fromarray(pixels).convert("RGB")
+
+
 class HayaiOcrEngine:
     @staticmethod
     def has_weights(assets_root: Path) -> bool:
@@ -403,14 +438,23 @@ class HayaiOcrEngine:
         crops = [image.crop(_clamp((x0 - 4, y0 - 4, x1 + 4, y1 + 4), width, height)) for x0, y0, x1, y1 in boxes]
         if not crops:
             return []
-        reads = self.model.ocr(
-            crops,
-            self.processor,
-            max_patches="auto",
-            batch_size=max(1, batch_size),
-            escalate=False,
-            max_new_tokens=128,
-        )
-        if len(reads) != len(crops):
-            raise RuntimeError("Hayai returned a different number of reads than requested crops")
-        return [_CJK_SPACE.sub("", unicodedata.normalize("NFKC", text)).strip() for text in reads]
+
+        def recognize(batch):
+            reads = self.model.ocr(batch, self.processor, max_patches="auto",
+                                   batch_size=max(1, batch_size), escalate=False, max_new_tokens=128)
+            if isinstance(reads, (str, dict)) or (isinstance(reads, tuple) and len(batch) == 1):
+                reads = [reads]
+            if len(reads) != len(batch):
+                raise RuntimeError("Hayai returned a different number of reads than requested crops")
+            return [normalize_read(value) for value in reads]
+
+        results = recognize(crops)
+        retries = {i: iter(contrast_crops(crop)) for i, crop in enumerate(crops) if not results[i]}
+        for _ in range(2):
+            batch = {i: variant for i, variants in retries.items()
+                     if not results[i] and (variant := next(variants, None)) is not None}
+            if not batch:
+                break
+            for i, value in zip(batch, recognize(list(batch.values()))):
+                results[i] = value
+        return results

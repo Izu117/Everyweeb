@@ -1,4 +1,5 @@
 {
+  "statsDynamicCanvas": { "message": "Dynamic canvas · current page only" },
   "extName": { "message": "Everyweeb — Local Manga Translator" },
   "extDesc": { "message": "Translate Japanese and Chinese manga directly on web readers, 100% locally on your NVIDIA GPU." },
   "popupTitle": { "message": "Everyweeb" },

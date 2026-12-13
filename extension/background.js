@@ -164,11 +164,6 @@ function dataUrlToBytes(value) {
   return bytes;
 }
 
-async function sha256Hex(bytes) {
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
 function parseHttpUrl(value) {
   try {
     const url = new URL(value);
@@ -370,7 +365,6 @@ async function translate(job) {
   const { signal } = job.controller;
   const bytes = await loadImageBytes(job.payload, job.senderTabUrl, signal);
   if (bytes.length > MAX_IMAGE_BYTES) throw new Error(t("errImageTooLarge"));
-  const imageHash = await sha256Hex(bytes);
   const { language, model, context, sfxMode, targetLang, llmUrl, llmModel } = job.payload;
   const sessionId = await getTabSessionId(job.tabId);
   translatedTabs.add(job.tabId);
@@ -382,7 +376,8 @@ async function translate(job) {
     mode: "web_redraw",
     model: model || DEFAULT_SETTINGS.model,
     sfx_mode: ["replace", "note", "keep"].includes(sfxMode) ? sfxMode : "replace",
-    image_hash: imageHash,
+    page_id: job.payload.pageId,
+    precache_only: Boolean(job.payload.precacheOnly),
     priority: job.priority,
     context: Array.isArray(context) ? context.slice(-10) : [],
     glossary: sanitizeGlossary(job.payload.glossary),
@@ -410,6 +405,11 @@ async function translate(job) {
   if (job.payload.precacheOnly) {
     return {
       status: result.status,
+      body_sha: result.body_sha,
+      cache_body_sha: result.cache_body_sha,
+      context_hash: result.context_hash,
+      glossary_revision: result.glossary_revision,
+      cache_scope: result.cache_scope,
       cached: Boolean(result.cached),
       context_out: Array.isArray(result.context_out) ? result.context_out : [],
       glossary_out: result.glossary_out || {},
@@ -437,6 +437,8 @@ function takeNextJob() {
       (queue[i].priority === queue[best].priority && queue[i].seq < queue[best].seq);
     if (better) best = i;
   }
+  if (queue[best].priority !== "high" &&
+      [...activeJobs].filter(job => job.priority !== "high").length >= Math.max(1, MAX_CONCURRENT - 1)) return null;
   return queue.splice(best, 1)[0];
 }
 
@@ -498,6 +500,7 @@ function enqueue(payload, tabId, senderTabUrl, sendResponse) {
     sendResponse(value);
   };
   const generation = payload.frameGeneration;
+  if (tabGeneration.get(tabId) > generation) return respond({ ok: false, dropped: true });
   if (tabGeneration.get(tabId) !== generation) {
     tabGeneration.set(tabId, generation);
     dropJobs((job) => job.tabId === tabId && job.generation !== generation);
@@ -551,6 +554,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   };
 
   switch (message.type) {
+    case "CACHE_SCOPE":
+      return reply(callServer("/cache/scope", { cache: "no-store" }, HEALTH_TIMEOUT_MS));
     case "HEALTH_CHECK":
       if (sender.tab) return forbid();
       return reply(callServer("/health", { cache: "no-store" }, HEALTH_TIMEOUT_MS));
@@ -562,7 +567,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case "CLEAR_CACHE":
       if (sender.tab) return forbid();
       return reply(
-        callServer("/v1/cache/clear", { method: "POST" }, CLEAR_TIMEOUT_MS).then(async (data) => {
+        callServer("/v1/cache/clear", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ include_disk: true }) }, CLEAR_TIMEOUT_MS).then(async (data) => {
+          // Tell open pages to drop their per-chapter glossary too.
           try {
             const tabs = await chrome.tabs.query({});
             tabs.forEach((tab) => chrome.tabs.sendMessage(tab.id, { type: "CLEAR_GLOSSARY" }).catch(() => {}));
@@ -572,6 +578,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return data;
         })
       );
+    case "CACHE_CHECK":
+      return reply(callServer("/cache/check", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pages: message.pages, settings: message.settings }),
+      }, CLEAR_TIMEOUT_MS));
     case "TRANSLATE_IMAGE":
       enqueue(message, tabId, sender.tab?.url || "", sendResponse);
       return true;
@@ -580,8 +591,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: false, error: t("errTabNotVisible") });
         return false;
       }
-      chrome.tabs.captureVisibleTab(sender.tab.windowId, { format: "png" }).then(
-        (dataUrl) => sendResponse({ ok: true, dataUrl }),
+      const ownsTab = async () => {
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        return tab?.active && tab.windowId === sender.tab.windowId && tab.url === sender.tab.url;
+      };
+      ownsTab().then((active) => {
+        if (!active) throw new Error(t("errTabNotVisible"));
+        return chrome.tabs.captureVisibleTab(sender.tab.windowId, { format: "png" });
+      }).then(
+        async (dataUrl) => {
+          sendResponse(await ownsTab()
+            ? { ok: true, dataUrl } : { ok: false, error: t("errTabNotVisible") });
+        },
         (error) => sendResponse({ ok: false, error: error?.message || t("errTabCaptureFailed") })
       );
       return true;
@@ -589,6 +610,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case "SET_PRIORITY": {
       const job = queue.find((j) => j.tabId === tabId && j.requestId === message.requestId);
       if (job) job.priority = message.priority === "prefetch" ? "prefetch" : "high";
+      drain();
       sendResponse({ ok: true });
       return false;
     }
@@ -603,6 +625,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     }
     case "CANCEL_STALE":
+      if (tabGeneration.get(tabId) > message.frameGeneration) return false;
       tabGeneration.set(tabId, message.frameGeneration);
       dropJobs((job) => job.tabId === tabId && job.generation !== message.frameGeneration);
       sendResponse({ ok: true });

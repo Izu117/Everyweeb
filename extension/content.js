@@ -9,8 +9,112 @@
   const BRIDGE_REQ_TYPE = "EVERYWEEB_CHAPTER_URLS_REQ";
   const BRIDGE_RES_TYPE = "EVERYWEEB_CHAPTER_URLS_RES";
   const BRIDGE_TIMEOUT_MS = 200;
-  const CANVAS_SETTLE_MS = 350;
-  const CANVAS_TURN_CHECK_MS = 250;
+  const CANVAS_SETTLE_MAX_MS = 850;
+  const CANVAS_TURN_CHECK_MS = 32;
+  const hot = new Map();
+  let cacheScope = "";
+  let glossaryRevision = "";
+  const receipts = new Map();
+  const ready = new Set();
+  const targetKey = (record) => record.isCanvas ? record.img : normalizeHttpUrl(record.src);
+
+  function clearHot() {
+    for (const entry of hot.values()) URL.revokeObjectURL(entry.url);
+    hot.clear();
+  }
+
+  function updateScope(scope) {
+    const next = typeof scope === "string" ? scope : "";
+    if (cacheScope !== next) clearHot();
+    cacheScope = next;
+  }
+
+  function updateGlossaryRevision() {
+    const next = JSON.stringify(Object.entries(chapterGlossary).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+    if (glossaryRevision !== next) clearHot();
+    glossaryRevision = next;
+  }
+
+  function storeHot(key, result, mime) {
+    const raw = atob(result.image_base64.split(",").pop());
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; ++i) bytes[i] = raw.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+    if (hot.has(key)) URL.revokeObjectURL(hot.get(key).url);
+    hot.delete(key);
+    const { image_base64, regions, ...metadata } = result;
+    hot.set(key, { ...metadata, url, cached: true });
+    while (hot.size > 7) {
+      const oldest = hot.keys().next().value;
+      const expired = hot.get(oldest).url;
+      URL.revokeObjectURL(expired);
+      for (const rec of records.values()) {
+        if (rec.status === "done" && rec.overlay?.src === expired && !isInViewport(rec.img)) {
+          removeLayer(rec);
+          rec.status = "warm";
+        }
+      }
+      hot.delete(oldest);
+    }
+    return url;
+  }
+
+  async function frameKey(record) {
+    // A sampled signature only schedules work. Reuse requires exact RGBA.
+    const img = record.img;
+    try {
+      let canvas = img;
+      if (!record.isCanvas) {
+        canvas = document.createElement("canvas");
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        canvas.getContext("2d").drawImage(img, 0, 0);
+      }
+      const { width, height } = canvas;
+      const pixels = canvas.getContext("2d").getImageData(0, 0, width, height).data;
+      const digest = await crypto.subtle.digest("SHA-256", pixels);
+      return JSON.stringify([chapterPathKey(), settings.language, settings.model, settings.llmUrl, settings.llmModel,
+        settings.targetLang, settings.sfxMode, cacheScope, glossaryRevision, width, height, ...new Uint8Array(digest)]);
+    } catch {
+      return null; // Cross-origin and WebGL frames use the server's byte identity.
+    }
+  }
+
+  async function verifiedFrameKey(record) {
+    // A canvas probe can predate a server restart or a glossary edit.
+    const probe = record.hotFrame;
+    record.hotFrame = null;
+    let key = null;
+    if (cacheScope) {
+      key = probe && probe.sig === record.canvasSig && hot.has(probe.key) ? probe.key : await frameKey(record);
+      if (!key || !hot.has(key)) return key;
+    }
+    const reply = await send({ type: "CACHE_SCOPE" });
+    updateScope(reply?.ok && reply.data?.cache_scope);
+    if (!cacheScope) return null;
+    return hot.has(key) ? key : frameKey(record);
+  }
+
+  function rememberReceipt(target, result) {
+    const body_sha = result.cache_body_sha || result.body_sha;
+    if (!target || !body_sha) return;
+    ready.delete(target);
+    receipts.set(target, { body_sha, context_hash: result.context_hash, glossary_revision: result.glossary_revision });
+  }
+
+  async function verifyResidency() {
+    const entries = [...receipts];
+    ready.clear();
+    for (let i = 0; i < entries.length; i += 256) {
+      const chunk = entries.slice(i, i + 256);
+      const reply = await send({ type: "CACHE_CHECK", pages: chunk.map(([, receipt]) => receipt),
+        settings: { language: settings.language, model: settings.model, target_lang: settings.targetLang,
+          llm_url: settings.llmUrl, llm_model: settings.llmModel, sfx_mode: settings.sfxMode, mode: "web_redraw" } });
+      chunk.forEach(([key, receipt], index) => {
+        if (receipts.get(key) === receipt && reply?.data?.pages?.[index]?.ready) ready.add(key);
+      });
+    }
+  }
   const SIGNATURE_SIZE = 32;
   const BLANK_RANGE = 6; // per-channel spread under which a sampled canvas counts as empty
   const PAGE_TURN_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space", "PageUp", "PageDown"]);
@@ -86,10 +190,12 @@
     } catch {
       chapterGlossary = {};
     }
+    updateGlossaryRevision();
   }
 
   function resetGlossary() {
     chapterGlossary = {};
+    updateGlossaryRevision();
     try {
       sessionStorage.removeItem(glossaryStorageKey || currentGlossaryKey());
     } catch {
@@ -116,6 +222,7 @@
       changed = true;
     }
     if (!changed) return;
+    updateGlossaryRevision();
     try {
       sessionStorage.setItem(glossaryStorageKey, JSON.stringify(chapterGlossary));
     } catch {
@@ -153,12 +260,12 @@
     );
   }
 
-  const isCanvas = (el) => el instanceof HTMLCanvasElement;
+  const isCanvas = (el) => el?.localName === "canvas";
   const sourceOf = (el) => (isCanvas(el) ? "" : el.currentSrc || el.src);
 
   // Some web readers paint (or unscramble) manga tiles onto a <canvas>.
   const isMangaCanvas = (el) =>
-    el instanceof HTMLCanvasElement &&
+    el?.localName === "canvas" &&
     !el.closest(LAYER_TAG) &&
     el.width >= MIN_NATURAL_WIDTH &&
     el.height >= MIN_NATURAL_HEIGHT &&
@@ -180,8 +287,59 @@
     return style.display !== "none" && style.visibility !== "hidden" && parseFloat(style.opacity) > 0;
   }
 
+  const paintEpoch = new WeakMap();
+  const watchedRoots = new WeakSet();
+  let canvasList = null;
+  function readerCanvases() {
+    // pump, context collection and prefetch can all ask in the same task.
+    if (!canvasList) {
+      canvasList = collectCanvases(document);
+      queueMicrotask(() => { canvasList = null; });
+    }
+    return canvasList;
+  }
+
+  function collectCanvases(root) {
+    const found = [];
+    if (!watchedRoots.has(root)) {
+      watchedRoots.add(root);
+      if (root !== document) {
+        root.addEventListener("scroll", scheduleSync, true);
+        root.addEventListener("click", scheduleCanvasCheck, true);
+      }
+    }
+    for (const node of root.querySelectorAll("*")) {
+      if (node.localName === "canvas") found.push(node);
+      if (node.shadowRoot) found.push(...collectCanvases(node.shadowRoot));
+      if (node.localName === "iframe" && node.contentDocument)
+        found.push(...collectCanvases(node.contentDocument));
+    }
+    return found;
+  }
+
+  // Map same-origin nested frames into top-level screenshot CSS coordinates.
+  function pageRect(img) {
+    const r = img.getBoundingClientRect();
+    let { left, top, width, height } = r;
+    let clip = [0, 0, img.ownerDocument.defaultView?.innerWidth || innerWidth, img.ownerDocument.defaultView?.innerHeight || innerHeight];
+    for (let win = img.ownerDocument.defaultView; win && win !== window; win = win.parent) {
+      const frame = win.frameElement;
+      if (!frame) return new DOMRect();
+      const f = frame.getBoundingClientRect();
+      const sx = f.width / (frame.offsetWidth || 1), sy = f.height / (frame.offsetHeight || 1);
+      const x = f.left + frame.clientLeft * sx, y = f.top + frame.clientTop * sy;
+      left = x + left * sx;
+      top = y + top * sy;
+      width *= sx;
+      height *= sy;
+      clip = [x + Math.max(0, clip[0]) * sx, y + Math.max(0, clip[1]) * sy,
+        x + Math.min(win.innerWidth, clip[2]) * sx, y + Math.min(win.innerHeight, clip[3]) * sy];
+    }
+    return { left, top, width, height, right: left + width, bottom: top + height, clip };
+  }
+
   function isInViewport(img, margin = 200) {
-    const rect = img.getBoundingClientRect();
+    const rect = pageRect(img);
     return (
       rect.bottom > -margin &&
       rect.top < innerHeight + margin &&
@@ -213,12 +371,9 @@
     isVisibleImage(img);
 
   function getMangaImages() {
-    return [
-      ...Array.from(document.images).filter(isMangaImage),
-      ...Array.from(document.querySelectorAll("canvas")).filter(isMangaCanvas),
-    ]
-      .map((img) => ({ img, top: Math.round(img.getBoundingClientRect().top) }))
-      .sort((a, b) => a.top - b.top)
+    return [...Array.from(document.images).filter(isMangaImage), ...readerCanvases().filter(isMangaCanvas)]
+      .map((img) => ({ img, top: Math.round(pageRect(img).top) }))
+      .sort((a, b) => a.top - b.top) // Stable: same-row targets keep DOM order.
       .map((entry) => entry.img);
   }
 
@@ -240,6 +395,13 @@
   function track(img) {
     let record = records.get(img);
     if (record) return record;
+    if (isCanvas(img) && !paintEpoch.has(img)) {
+      paintEpoch.set(img, 0);
+      img.addEventListener("everyweeb-paint", () => {
+        paintEpoch.set(img, paintEpoch.get(img) + 1);
+        if (records.has(img)) checkCanvasRecord(records.get(img));
+      });
+    }
     record = {
       img,
       src: sourceOf(img),
@@ -278,6 +440,11 @@
     releaseHost(record);
     removeLayer(record);
     records.delete(record.img);
+    if (record.isCanvas) {
+      pretranslateQueue = pretranslateQueue.filter(target => target !== record.img);
+      ready.delete(record.img);
+      receipts.delete(record.img);
+    }
     record.requestId = null;
   }
 
@@ -287,6 +454,10 @@
     if (currentPath !== lastChapterPath) {
       lastChapterPath = currentPath;
       urlRecords.clear();
+      clearHot();
+      ready.clear();
+      receipts.clear();
+      pretranslateQueue = [];
       bridgeChapter = { path: "", source: "none", urls: [], currentIndex: 0, fetchedAt: 0 };
       if (pretranslateActive) stopPretranslate();
       bumpGeneration();
@@ -295,7 +466,7 @@
     for (const record of Array.from(records.values())) {
       const { img } = record;
       const changed = sourceOf(img) !== record.src || img.getAttribute("src") !== record.srcAttribute;
-      if (!img.isConnected || changed) {
+      if (!img.isConnected || !img.ownerDocument.defaultView || changed) {
         if (record.status === "pending") cancelled.push(record.requestId);
         untrack(record);
         if (img.isConnected && !record.isCanvas) scanOnLoad(img);
@@ -395,16 +566,26 @@
     const context = [];
     for (let i = pages.indexOf(img) - 1; i >= 0 && context.length < CONTEXT_LIMIT; i--) {
       const record = records.get(pages[i]);
-      if (record?.status === "done") context.unshift(...record.contextOut);
+      if (["done", "warm"].includes(record?.status)) context.unshift(...record.contextOut);
     }
     return context.slice(-CONTEXT_LIMIT);
   }
 
   function request(record, priority, pages, { manual = false } = {}) {
-    if (record.status === "done") return;
+    if (record.status === "done" || (record.status === "warm" && priority === "prefetch")) return;
     if (record.status === "error" && !manual) return;
-    // A canvas is translated only after its tiles stop changing.
-    if (record.isCanvas && record.canvasSig === null && !(manual && settleCanvasNow(record))) return;
+    // A canvas is translated only after its tiles stopped changing.
+    if (record.isCanvas && record.canvasSig === null) {
+      if (manual) {
+        record.waitManual = true;
+        if (sampleCanvasSignature(record.img) === "BLANK") {
+          record.captureError = "canvas_blank";
+          fail(record, t("errCanvasReadFailed"));
+        }
+      }
+      checkCanvasRecord(record);
+      return;
+    }
     if (manual) record.manual = true;
     if (record.status === "pending") {
       if (priority === "high" && record.priority !== "high") {
@@ -419,7 +600,8 @@
 
   async function run(record, priority, context) {
     const requestId = `${generation}-${++requestSequence}`;
-    const startedAt = performance.now();
+    const startedAt = record.turnStarted ?? performance.now();
+    record.turnStarted = null;
     record.status = "pending";
     record.priority = priority;
     record.requestId = requestId;
@@ -430,8 +612,37 @@
     const src = record.src;
     const isInline = /^(blob|data):/i.test(src);
     syncGlossaryKey();
+    const key = priority === "high" ? await verifiedFrameKey(record) : null;
+    const requestScope = cacheScope;
+    const requestGlossary = glossaryRevision;
+    record.hotFrame = null;
+    if (isStale()) return;
+    if (record.isCanvas && sampleCanvasSignature(record.img) !== record.canvasSig) {
+      checkCanvasRecord(record);
+      return;
+    }
+    if (key && hot.has(key)) {
+      const entry = hot.get(key);
+      hot.delete(key);
+      hot.set(key, entry);
+      await show(record, entry, startedAt, requestId, key);
+      return;
+    }
     let inlineBase64 = null;
-    if (record.isCanvas) inlineBase64 = await readCanvasBytes(record);
+    if (record.isCanvas) {
+      record.captureError = null;
+      inlineBase64 = await readCanvasBytes(record);
+      if (isStale()) return;
+      if (sampleCanvasSignature(record.img) !== record.canvasSig) {
+        record.waitManual = record.manual;
+        checkCanvasRecord(record);
+        return;
+      }
+      if (!inlineBase64) {
+        record.captureError ||= "canvas_encode_failed";
+        console.warn("[Everyweeb]", record.captureError);
+      }
+    }
     else if (isInline) inlineBase64 = await readInPage(record.img, src);
     if (record.isCanvas && !inlineBase64 && !isStale()) {
       if (record.priority === "prefetch" && !record.manual) {
@@ -448,6 +659,8 @@
       type: "TRANSLATE_IMAGE",
       glossary: { ...chapterGlossary },
       requestId,
+      pageId: record.isCanvas ? chapterPathKey() : normalizeHttpUrl(src) || "",
+      precacheOnly: priority === "prefetch",
       imageUrl: isInline || record.isCanvas ? "" : src,
       fallbackBase64: inlineBase64,
       language: settings.language,
@@ -482,7 +695,18 @@
     if (!response?.ok) {
       fail(record, response?.error || t("errTranslateFailed"));
     } else {
-      await show(record, response.result, performance.now() - startedAt, requestId);
+      updateScope(response.result.cache_scope);
+      if (message.precacheOnly) {
+        rememberReceipt(targetKey(record), response.result);
+        record.status = "warm";
+        record.contextOut = response.result.context_out || [];
+        mergeGlossary(response.result.glossary_out);
+        removeLayer(record);
+        if (record.priority === "high") request(record, "high", getMangaImages());
+      } else {
+        const valid = requestScope === cacheScope && requestGlossary === glossaryRevision;
+        await show(record, response.result, startedAt, requestId, valid ? key : null);
+      }
     }
     pump();
   }
@@ -519,11 +743,17 @@
         }
       }
       if (maxAlpha < 8 || high.every((value, channel) => value - low[channel] <= BLANK_RANGE)) return "BLANK";
-      return `${(hash >>> 0).toString(16)}:${canvas.width}x${canvas.height}`;
+      return `${(hash >>> 0).toString(16)}:${canvas.width}x${canvas.height}:${paintEpoch.get(canvas)}`;
     } catch (error) {
       // Drawing a cross-origin canvas taints the scratch canvas for good, so start a new one.
       signatureCanvas = signatureContext = null;
-      if (error?.name === "SecurityError") return `TAINTED:${canvas.width}x${canvas.height}:${location.href}`;
+      if (error?.name === "SecurityError") {
+        const page = canvas.closest("[data-page],[data-page-index]")?.dataset;
+        return ["TAINTED", canvas.width, canvas.height, location.href, page?.page, page?.pageIndex,
+          paintEpoch.get(canvas), ...captureBounds(canvas).slice(4, 8)
+            .map((v, i) => Math.round(v * (i % 2 ? canvas.height : canvas.width)))].join(":");
+      }
+      console.warn("[Everyweeb] canvas_signature_failed", error.name);
       return "BLANK";
     }
   }
@@ -538,45 +768,66 @@
     record.manual = false;
     record.contextOut = [];
     record.cooldownUntil = 0;
+    record.segment = null;
     record.canvasSig = null;
+    record.hotFrame = null;
+    ready.delete(record.img);
+    receipts.delete(record.img);
     removeLayer(record);
   }
 
   function checkCanvasRecord(record) {
     const sig = sampleCanvasSignature(record.img);
     if (sig === record.canvasSig) return;
-    if (sig === record.canvasPendingSig && record.canvasSettleTimer) return;
+    if (sig === record.canvasPendingSig && record.canvasSettleTimer) return; // Already waiting for it to settle.
     if (record.canvasSig !== null) resetCanvasRecord(record);
     clearTimeout(record.canvasSettleTimer);
     record.canvasSettleTimer = null;
     record.canvasPendingSig = sig === "BLANK" ? null : sig;
-    if (sig !== "BLANK") record.canvasSettleTimer = setTimeout(() => settleCanvas(record), CANVAS_SETTLE_MS);
+    if (sig === "BLANK") {
+      record.turnStarted = null;
+      return;
+    }
+    record.turnStarted ??= performance.now();
+    scheduleSettle(record);
+    if (hot.size && (record.waitManual || autoEnabled) && !record.probingHot && !sig.startsWith("TAINTED:")) {
+      record.probingHot = true;
+      frameKey(record).then(key => {
+        record.probingHot = false;
+        if (!key || !hot.has(key) || record.canvasPendingSig !== sig || !record.canvasSettleTimer ||
+            records.get(record.img) !== record || sampleCanvasSignature(record.img) !== sig) return;
+        clearTimeout(record.canvasSettleTimer);
+        record.hotFrame = { sig, key };
+        settleCanvas(record);
+      });
+    }
   }
 
+  function scheduleSettle(record) {
+    const remaining = CANVAS_SETTLE_MAX_MS - (performance.now() - record.turnStarted);
+    record.canvasSettleTimer = setTimeout(() => settleCanvas(record), Math.max(0, Math.min(100, remaining)));
+  }
+
+  // Two equal samples 100 ms apart, extending only during active repaint.
   function settleCanvas(record) {
     record.canvasSettleTimer = null;
     if (records.get(record.img) !== record) return;
     const sig = sampleCanvasSignature(record.img);
     if (sig === "BLANK") {
+      record.turnStarted = null;
       record.canvasPendingSig = null;
       return;
     }
-    if (sig !== record.canvasPendingSig) {
+    if (sig !== record.canvasPendingSig && performance.now() - record.turnStarted < CANVAS_SETTLE_MAX_MS) {
       record.canvasPendingSig = sig;
-      record.canvasSettleTimer = setTimeout(() => settleCanvas(record), CANVAS_SETTLE_MS);
+      scheduleSettle(record);
       return;
     }
     record.canvasSig = sig;
-    pump();
-  }
-
-  function settleCanvasNow(record) {
-    const sig = sampleCanvasSignature(record.img);
-    if (sig === "BLANK") return false;
-    clearTimeout(record.canvasSettleTimer);
-    record.canvasSettleTimer = null;
-    record.canvasSig = record.canvasPendingSig = sig;
-    return true;
+    if (record.waitManual) {
+      record.waitManual = false;
+      request(record, "high", getMangaImages(), { manual: true });
+    } else pump();
   }
 
   function checkCanvasSignatures() {
@@ -589,7 +840,10 @@
   }
 
   function scheduleCanvasCheck() {
-    if (canvasTurnTimer || !document.querySelector("canvas")) return;
+    if (canvasTurnTimer) return;
+    for (const { img, canvasSig, canvasPendingSig } of records.values()) {
+      if ((canvasSig || canvasPendingSig)?.startsWith("TAINTED:")) paintEpoch.set(img, paintEpoch.get(img) + 1);
+    }
     canvasTurnTimer = setTimeout(() => {
       canvasTurnTimer = null;
       scan();
@@ -597,8 +851,6 @@
   }
 
   function encodeCanvas(canvas) {
-    const webp = canvas.toDataURL("image/webp", 0.92);
-    if (/^data:image\/webp;base64,/.test(webp)) return webp;
     const png = canvas.toDataURL("image/png");
     return /^data:image\/png;base64,/.test(png) ? png : null;
   }
@@ -612,48 +864,68 @@
     }
   }
 
-  async function captureCanvasRegion(record) {
-    const canvas = record.img;
-    const margin = 2;
-    const fits = (rect) =>
-      rect.width >= 1 &&
-      rect.height >= 1 &&
-      rect.left >= -margin &&
-      rect.top >= -margin &&
-      rect.right <= innerWidth + margin &&
-      rect.bottom <= innerHeight + margin;
-    if (document.hidden || !canvas.isConnected || !fits(canvas.getBoundingClientRect())) return null;
+  function captureBounds(canvas) {
+    const r = pageRect(canvas), style = getComputedStyle(canvas);
+    const [l, t, right, bottom] = r.clip || [0, 0, 0, 0];
+    const sx = r.width / (canvas.offsetWidth || 1), sy = r.height / (canvas.offsetHeight || 1);
+    const pad = (side) => parseFloat(style["padding" + side]) + parseFloat(style["border" + side + "Width"]);
+    const x = r.left + pad("Left") * sx, y = r.top + pad("Top") * sy;
+    const w = r.right - pad("Right") * sx - x, h = r.bottom - pad("Bottom") * sy - y;
+    const a = Math.max(0, l, x), b = Math.max(0, t, y);
+    const c = Math.min(innerWidth, right, x + w), d = Math.min(innerHeight, bottom, y + h);
+    return [a, b, c, d, (a-x)/w, (b-y)/h, (c-a)/w, (d-b)/h, innerWidth, innerHeight];
+  }
 
-    const { layer } = record;
-    layer?.style.setProperty("visibility", "hidden", "important");
-    let response;
+  async function captureCanvasRegion(record) {
+    const { img, layer, requestId } = record;
+    const bounds = captureBounds(img);
+    const [a, b, c, d, x, y, w, h, vw, vh] = bounds;
+    const reject = (reason) => { record.captureError = reason; return null; };
+    if (document.hidden || !img.isConnected || !(c-a >= 32 && d-b >= 32)) return reject("canvas_not_visible");
+    record.capturingLayer = layer;
+    layer?.style.setProperty("display", "none", "important");
     try {
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      response = await send({ type: "CAPTURE_CANVAS_REGION" });
-    } finally {
-      layer?.style.removeProperty("visibility");
-    }
-    if (!response?.ok || !/^data:image\/png;base64,/.test(response.dataUrl || "")) return null;
-
-    try {
-      const rect = canvas.getBoundingClientRect();
-      if (!fits(rect)) return null;
+      const response = await send({ type: "CAPTURE_CANVAS_REGION" });
+      if (!response?.ok || !response.dataUrl) return reject(response?.error || "capture_failed");
       const shot = new Image();
       shot.src = response.dataUrl;
       await shot.decode();
-      const ratio = window.devicePixelRatio || 1;
-      const sx = Math.max(0, Math.round(rect.left * ratio));
-      const sy = Math.max(0, Math.round(rect.top * ratio));
-      const sw = Math.min(shot.naturalWidth - sx, Math.round(rect.width * ratio));
-      const sh = Math.min(shot.naturalHeight - sy, Math.round(rect.height * ratio));
-      if (sw <= 0 || sh <= 0) return null;
+      if (document.hidden || captureBounds(img).some((v, i) => v !== bounds[i])) return reject("viewport_changed");
+      const rx = shot.naturalWidth / vw, ry = shot.naturalHeight / vh;
       const out = document.createElement("canvas");
-      out.width = sw;
-      out.height = sh;
-      out.getContext("2d").drawImage(shot, sx, sy, sw, sh, 0, 0, sw, sh);
+      out.width = Math.round((c-a)*rx);
+      out.height = Math.round((d-b)*ry);
+      const ctx = out.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(shot, a*rx, b*ry, (c-a)*rx, (d-b)*ry, 0, 0, out.width, out.height);
+      // Trim paired full-height black bars only, retaining exact overlay offsets.
+      const step = Math.max(1, Math.floor(out.height/48));
+      const data = ctx.getImageData(0, 0, out.width, out.height).data;
+      function black(col) {
+        for (let row = 0; row < out.height; row += step) {
+          const i = 4*(row*out.width + col);
+          if (Math.max(data[i], data[i+1], data[i+2]) > 12) return false;
+        }
+        return true;
+      }
+      let trim = 0;
+      while (trim < out.width*0.35 && black(trim) && black(out.width-1-trim)) trim++;
+      if (trim < 8 || trim >= out.width*0.35) trim = 0;
+      const offset = trim/out.width;
+      if (trim) {
+        const art = ctx.getImageData(trim, 0, out.width-2*trim, out.height);
+        out.width = art.width;
+        ctx.putImageData(art, 0, 0);
+      }
+      if (sampleCanvasSignature(out) === "BLANK") return reject("capture_blank");
+      if (!img.isConnected || record.requestId !== requestId || record.layer !== layer) return reject("capture_superseded");
+      record.segment = { x: x+w*offset, y, w: w*(1-2*offset), h };
       return encodeCanvas(out);
-    } catch {
-      return null;
+    } catch (error) {
+      return reject("capture_decode_failed: " + error.message);
+    } finally {
+      if (record.capturingLayer === layer) record.capturingLayer = null;
+      if (layer === record.layer) syncLayer(record);
     }
   }
 
@@ -690,8 +962,9 @@
     }
   }
 
-  async function show(record, result, elapsedMs, requestId) {
-    if (!result.image_base64) {
+  async function show(record, result, startedAt, requestId, key) {
+    const hotUrl = hot.get(key) === result ? result.url : null;
+    if (!hotUrl && !result.image_base64) {
       fail(record, t("errNoImageReturned"));
       return;
     }
@@ -705,7 +978,7 @@
     mergeGlossary(result.glossary_out);
     ensureLayer(record);
     const { overlay } = record;
-    overlay.src = isDataUrl ? encoded : `data:${mime};base64,${encoded}`;
+    overlay.src = hotUrl || storeHot(key || requestId, result, mime);
     try {
       await overlay.decode();
     } catch {
@@ -713,11 +986,19 @@
       return;
     }
     if (record.requestId !== requestId) return;
+    if (record.isCanvas && record.canvasSig !== sampleCanvasSignature(record.img)) {
+      record.waitManual = record.manual;
+      checkCanvasRecord(record);
+      return;
+    }
     record.status = "done";
     record.contextOut = Array.isArray(result.context_out) ? result.context_out.slice(-CONTEXT_LIMIT) : [];
+    rememberReceipt(targetKey(record), result);
     record.bubbles = Array.isArray(result.bubbles) ? result.bubbles : [];
     renderStudyBubbles(record);
     overlay.classList.add("everyweeb-ready");
+    const elapsedMs = performance.now() - startedAt;
+    record.end_to_end_ms = elapsedMs;
     const total = !result.cached && result.timings?.total_ms ? result.timings.total_ms : elapsedMs;
     const seconds = (total / 1000).toFixed(1);
     const warnCount =
@@ -931,12 +1212,29 @@
 
   function syncLayer(record) {
     const { img, layer, overlay } = record;
-    if (!layer || !img.isConnected) return;
+    if (!layer || !img.isConnected || layer === record.capturingLayer) return;
     const style = getComputedStyle(img);
     if (!img.offsetWidth || !isVisibleImage(img)) {
       setStyle(layer, "display", "none");
       return;
     }
+    if (record.isCanvas && (record.segment || img.getRootNode() !== document)) {
+      const [a, b, c, d, x, y, w, h] = captureBounds(img);
+      if (!(w > 0 && h > 0)) { setStyle(layer, "display", "none"); return; }
+      const seg = record.segment || { x: 0, y: 0, w: 1, h: 1 };
+      const clip = [y-seg.y, seg.x+seg.w-x-w, seg.y+seg.h-y-h, x-seg.x]
+        .map((n, i) => Math.max(0, n)*100/(i%2 ? seg.w : seg.h) + "%");
+      setStyle(layer, "clip-path", "inset(" + clip.join(" ") + ")");
+      const width = (c-a)/w, height = (d-b)/h;
+      if (layer.parentNode !== document.body) document.body.appendChild(layer);
+      for (const [key, value] of Object.entries({ display: "block", position: "fixed",
+        left: (a+(seg.x-x)*width)+"px", top: (b+(seg.y-y)*height)+"px",
+        width: seg.w*width+"px", height: seg.h*height+"px", "z-index": "2147483645" }))
+        setStyle(layer, key, value);
+      setStyle(overlay, "object-fit", record.segment ? "fill" : style.objectFit);
+      return;
+    }
+    layer.style.removeProperty("clip-path");
     const container = hostFor(img);
     if (!container) return;
     const fixed = style.position === "fixed";
@@ -951,7 +1249,7 @@
     let left = img.offsetLeft;
     let top = img.offsetTop;
     if (fixed || img.offsetParent !== container) {
-      const imgRect = img.getBoundingClientRect();
+      const imgRect = pageRect(img);
       const shift = transformShift(img, style);
       left = imgRect.left - shift.x;
       top = imgRect.top - shift.y;
@@ -1074,14 +1372,16 @@
   }
 
   function isUrlDone(url) {
+    if (isCanvas(url)) return ["warm", "done"].includes(records.get(url)?.status);
     if (urlRecords.get(url)?.status === "done") return true;
     for (const record of records.values()) {
-      if (record.status === "done" && normalizeHttpUrl(record.src) === url) return true;
+      if (["done", "warm"].includes(record.status) && normalizeHttpUrl(record.src) === url) return true;
     }
     return false;
   }
 
   function isUrlPending(url) {
+    if (isCanvas(url)) return records.get(url)?.status === "pending" || !!records.get(url)?.canvasSettleTimer;
     if (urlRecords.get(url)?.status === "pending") return true;
     for (const record of records.values()) {
       if (record.status === "pending" && normalizeHttpUrl(record.src) === url) return true;
@@ -1121,7 +1421,7 @@
         continue;
       }
       for (const rec of records.values()) {
-        if (rec.status === "done" && normalizeHttpUrl(rec.src) === prevUrl && rec.contextOut?.length) {
+        if (["done", "warm"].includes(rec.status) && targetKey(rec) === prevUrl && rec.contextOut?.length) {
           context.unshift(...rec.contextOut);
           break;
         }
@@ -1132,6 +1432,10 @@
 
   async function precacheUrl(url, orderedUrls) {
     if (!url || isUrlDone(url) || isUrlPending(url)) return;
+    if (isCanvas(url)) {
+      request(track(url), "prefetch", getMangaImages());
+      return;
+    }
     const existing = urlRecords.get(url);
     if (existing && existing.status === "error" && Date.now() < existing.cooldownUntil) return;
     const domImg = findDomImageForUrl(url);
@@ -1147,6 +1451,7 @@
       type: "TRANSLATE_IMAGE",
       glossary: { ...chapterGlossary },
       requestId,
+      pageId: url,
       imageUrl: url,
       fallbackBase64: null,
       language: settings.language,
@@ -1177,6 +1482,7 @@
       entry.status = "error";
       entry.cooldownUntil = Date.now() + 8000;
     } else {
+      rememberReceipt(url, response.result);
       entry.status = "done";
       entry.contextOut = Array.isArray(response.result?.context_out) ? response.result.context_out.slice(-CONTEXT_LIMIT) : [];
       mergeGlossary(response.result?.glossary_out);
@@ -1235,8 +1541,12 @@
   }
 
   function getPretranslateTargets() {
-    const pages = getMangaImages().filter((el) => !isCanvas(el));
-    const first = Math.max(0, pages.findIndex((img) => img.getBoundingClientRect().bottom > 0));
+    const pages = getMangaImages();
+    for (const canvas of readerCanvases()) {
+      if (!pages.includes(canvas) && !canvas.closest(LAYER_TAG) && canvas.width >= MIN_NATURAL_WIDTH &&
+          canvas.height >= MIN_NATURAL_HEIGHT && sampleCanvasSignature(canvas) !== "BLANK") pages.push(canvas);
+    }
+    const first = Math.max(0, pages.findIndex((img) => pageRect(img).bottom > 0));
     const ordered = pages.slice(first).concat(pages.slice(0, first));
     const sequence = getPrefetchSequence();
     const anchor = Math.max(0, sequence.indexOf(ordered[0]));
@@ -1269,7 +1579,11 @@
         pushUrl(url);
       }
     }
-    for (const img of getPretranslateTargets()) pushUrl(sourceOf(img));
+    for (const img of getPretranslateTargets()) {
+      if (isCanvas(img)) {
+        if (sampleCanvasSignature(img) !== "BLANK") ordered.push(img);
+      } else pushUrl(sourceOf(img));
+    }
     for (const url of collectLazyImageUrls()) pushUrl(url);
     return ordered;
   }
@@ -1281,12 +1595,12 @@
     let errors = 0;
     let waiting = 0;
     for (const url of queue) {
-      if (isUrlDone(url)) {
+      if (ready.has(url)) {
         done++;
       } else if (isUrlPending(url)) {
         pending++;
         waiting++;
-      } else if (urlRecords.get(url)?.status === "error") {
+      } else if ((isCanvas(url) ? records : urlRecords).get(url)?.status === "error") {
         errors++;
       } else {
         waiting++;
@@ -1310,8 +1624,8 @@
     let inFlight = countPrefetchInFlight();
     let hasRemaining = false;
     for (const url of pretranslateQueue) {
-      if (isUrlDone(url)) continue;
-      const urec = urlRecords.get(url);
+      if (isUrlDone(url) || (isCanvas(url) && !url.isConnected)) continue;
+      const urec = isCanvas(url) ? records.get(url) : urlRecords.get(url) || records.get(findDomImageForUrl(url));
       if (urec?.status === "error") continue;
       hasRemaining = true;
       if (isUrlPending(url)) continue;
@@ -1321,6 +1635,7 @@
     }
     if (!hasRemaining && inFlight === 0) {
       stopPretranslate();
+      void verifyResidency();
     }
   }
 
@@ -1331,8 +1646,20 @@
       if (entry.status === "error") urlRecords.delete(url);
     }
     pretranslateQueue = buildPretranslateUrlQueue();
+    await verifyResidency();
+    for (const target of pretranslateQueue) {
+      if (ready.has(target)) continue;
+      if (urlRecords.get(target)?.status !== "pending") urlRecords.delete(target);
+      for (const rec of records.values()) {
+        if (targetKey(rec) === target && ["warm", "done", "error"].includes(rec.status)) {
+          rec.status = "idle";
+          removeLayer(rec);
+        }
+      }
+    }
     const progress = pretranslateProgress();
-    const isDynamicViewer = Boolean(document.querySelector("canvas")) && pretranslateQueue.length === 0;
+    const isDynamicViewer =
+      readerCanvases().length === 1 && !pretranslateQueue.some(t => !isCanvas(t));
     if (!progress.waiting) {
       stopPretranslate();
       return {
@@ -1387,9 +1714,11 @@
     const pages = getMangaImages();
     const visible = [];
     pages.forEach((img, index) => {
-      const rect = img.getBoundingClientRect();
+      const rect = pageRect(img);
       const onScreen = rect.bottom > 0 && rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth;
-      if (onScreen && isVisibleImage(img)) visible.push(index);
+      if (onScreen && isVisibleImage(img)) {
+        visible.push(index);
+      }
     });
     visible.forEach((index) => request(track(pages[index]), "high", pages, { manual: true }));
     if (visible.length) prefetchAfter(visible[visible.length - 1], pages);
@@ -1401,15 +1730,16 @@
     const count = (status) => pages.filter((img) => records.get(img)?.status === status).length;
     const progress = pretranslateProgress();
     const bridgeCount = bridgeChapter.path === chapterPathKey() ? bridgeChapter.urls.length : 0;
-    const chapterTotal = Math.max(pages.length, bridgeCount, pretranslateActive ? progress.total : 0);
-    const chapterTranslated = Math.max(count("done"), progress.done);
-    const pendingTotal =
-      count("pending") + Array.from(urlRecords.values()).filter((entry) => entry.status === "pending").length;
+    const chapterTotal = Math.max(pages.length, bridgeCount, progress.total);
+    const chapterTranslated = progress.done;
+    const pendingTotal = count("pending") + Array.from(urlRecords.values()).filter((e) => e.status === "pending").length;
     return {
       host,
       detected: pages.length,
       chapterTotal,
       chapterTranslated,
+      dynamicCanvas: pages.filter(isCanvas).length === 1 && !bridgeCount && progress.total <= 1,
+      end_to_end_ms: pages.map(img => records.get(img)?.end_to_end_ms).find(Number.isFinite),
       translated: count("done"),
       pending: pendingTotal,
       errors: count("error"),
@@ -1446,9 +1776,16 @@
         break;
       case "CLEAR_GLOSSARY":
         resetGlossary();
+        clearHot();
+        receipts.clear();
+        ready.clear();
+        urlRecords.clear();
+        bumpGeneration();
+        Array.from(records.values()).forEach(untrack);
         break;
       case "GET_PAGE_STATS":
-        break;
+        verifyResidency().then(() => sendResponse({ ok: true, stats: getPageStats() }));
+        return true;
       default:
         return false;
     }
@@ -1478,6 +1815,10 @@
       changes.serverUrl
     ) {
       urlRecords.clear();
+      clearHot();
+      ready.clear();
+      receipts.clear();
+      pretranslateQueue = [];
       bumpGeneration();
       Array.from(records.values()).forEach(untrack);
       scan();
@@ -1581,6 +1922,7 @@
     };
     document.addEventListener("transitionend", onEffectEnd, true);
     document.addEventListener("animationend", onEffectEnd, true);
+    document.addEventListener("touchend", scheduleCanvasCheck, { capture: true, passive: true });
     document.addEventListener("click", scheduleCanvasCheck, { capture: true, passive: true });
     window.addEventListener(
       "keydown",
@@ -1589,7 +1931,7 @@
       },
       { capture: true, passive: true }
     );
-    window.addEventListener("pagehide", () => bumpGeneration());
+    window.addEventListener("pagehide", () => { clearHot(); bumpGeneration(); });
     window.addEventListener("pageshow", (event) => {
       if (event.persisted) scan();
     });

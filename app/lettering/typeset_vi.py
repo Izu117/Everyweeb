@@ -16,6 +16,7 @@ from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw, ImageFont
 
 from app.runtime import ROOT
+from app.vision.cg import chromatic, contrast, palette
 from app.vision.bubble_geometry import REFERENCE_SIZE, intersection_area, pixel_box, regions
 
 JAPANESE = re.compile(r"[\u3005\u303b\u3040-\u30ff\u31f0-\u31ff\u3400-\u9fff\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af]")
@@ -109,7 +110,48 @@ class LetteringFace:
 def font_for(text: str, style: str = "dialogue", *, family: str | None = None) -> str | None:
     main = family or active_dialogue_font()
     codepoints = {ord(char) for char in text if not char.isspace()}
-    return main if codepoints <= coverage(main) | coverage(SYMBOL_FALLBACK) else None
+    preferred = {"heading": SECONDARY_DIALOGUE_FONT, "narration": "Nunito.ttf",
+                 "sfx": SFX_DISPLAY_FONT}.get(style, main)
+    if main in {"custom-dialogue.ttf", os.getenv("EVERYWEEB_DIALOGUE_FONT")} and style != "sfx":
+        preferred = main
+    for name in dict.fromkeys((preferred, main, SECONDARY_DIALOGUE_FONT, "Nunito.ttf")):
+        if (ROOT / "fonts" / name).is_file() and codepoints <= coverage(name) | coverage(SYMBOL_FALLBACK):
+            return name
+    return None
+
+
+def apply_style(layout, bubble, surface):
+    layout["ink"] = INK
+    if surface in {"white_box", "white_bubble"}:
+        if not chromatic(bubble):
+            return
+        if not bubble.get("bg_color") or min(bubble["bg_color"]) < 225:
+            bubble = dict(bubble, bg_color=[255]*3)
+    elif not bubble.get("bg_color"):
+        return
+    ink, halo = palette(bubble, bubble.get("region_class", "dialogue"))
+    if not layout["stroke_px"] and contrast(ink, bubble["bg_color"]) < 4.5:
+        ink = list(ink)
+        while max(ink) and contrast(ink, bubble["bg_color"]) < 4.5:
+            ink = [int(c * .9) for c in ink]
+        if contrast(ink, bubble["bg_color"]) < 4.5:
+            ink = [255]*3
+    layout["ink"] = tuple(ink)
+    if halo and layout["stroke_px"]:
+        layout["outline"] = tuple(halo)
+
+
+def paint_layout(image, draw, layout):
+    boxes = layout["ink_boxes"]
+    snapshots = [(box, image.crop(box)) for box in boxes]
+    try:
+        for (line, x, y), box in zip(layout["runs"], boxes, strict=True):
+            paint_line(image, draw, line, x, y, box, layout)
+    except Exception:
+        for box, snapshot in snapshots:
+            image.paste(snapshot, box)
+        return False
+    return True
 
 
 def caption(text: str) -> str:
@@ -258,7 +300,7 @@ def paint_line(image, draw, line: str, x: int, y: int, box, layout):
         ink = ink.resize(patch_size, Image.Resampling.LANCZOS)
     if layout["stroke_px"]:
         halo = Image.fromarray(cv2.dilate(np.asarray(ink), HALO_KERNEL))
-        image.paste("#FFFFFF", box, halo.resize(size, Image.Resampling.LANCZOS))
+        image.paste(layout.get("outline", "#FFFFFF"), box, halo.resize(size, Image.Resampling.LANCZOS))
     image.paste(layout["ink"], box, ink.resize(size, Image.Resampling.LANCZOS))
 
 
@@ -284,6 +326,7 @@ def letter_page(image, bubbles, clean_plate: bool = False, protected=(), unreada
             item.pop("render_warning", None)
         text = caption(" ".join(item["text"] for item in items))
         style = "narration" if kind == "white_box" else "dialogue"
+        style = items[0].get("region_class", style)
         family = font_for(text, style)
         align = "left" if kind == "white_box" else "center"
         invalid = not text.strip() or bool(JAPANESE.search(text))
@@ -333,9 +376,12 @@ def letter_page(image, bubbles, clean_plate: bool = False, protected=(), unreada
                 item["render_warning"] = warning
                 item["layout"] = {"rendered": False, "container": kind, "box": rectangle, "group": item_ids}
             continue
-        layout["ink"] = INK
-        for (line, x, y), ink_box in zip(layout["runs"], layout["ink_boxes"]):
-            paint_line(image, draw, line, x, y, ink_box, layout)
+        apply_style(layout, items[0], kind)
+        if not paint_layout(image, draw, layout):
+            for item in items:
+                item["render_warning"] = "paint failed"
+                item["layout"] = {"rendered": False, "container": kind, "box": rectangle}
+            continue
         occupied.extend(layout["ink_boxes"])
         for item in items:
             item["layout"] = {
