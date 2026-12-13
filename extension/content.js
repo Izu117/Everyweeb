@@ -59,6 +59,8 @@
     return url;
   }
 
+  const captureGeometry = img => `${img.offsetWidth}x${img.offsetHeight}@${globalThis.devicePixelRatio || 1}`;
+
   async function frameKey(record) {
     // A sampled signature only schedules work. Reuse requires exact RGBA.
     const img = record.img;
@@ -74,7 +76,8 @@
       const pixels = canvas.getContext("2d").getImageData(0, 0, width, height).data;
       const digest = await crypto.subtle.digest("SHA-256", pixels);
       return JSON.stringify([chapterPathKey(), settings.language, settings.model, settings.llmUrl, settings.llmModel,
-        settings.targetLang, settings.sfxMode, cacheScope, glossaryRevision, width, height, ...new Uint8Array(digest)]);
+        settings.targetLang, settings.sfxMode, cacheScope, glossaryRevision, width, height,
+        record.isCanvas ? captureGeometry(img) : "", ...new Uint8Array(digest)]);
     } catch {
       return null; // Cross-origin and WebGL frames use the server's byte identity.
     }
@@ -99,7 +102,8 @@
     const body_sha = result.cache_body_sha || result.body_sha;
     if (!target || !body_sha) return;
     ready.delete(target);
-    receipts.set(target, { body_sha, context_hash: result.context_hash, glossary_revision: result.glossary_revision });
+    receipts.set(target, { body_sha, capture_geometry: isCanvas(target) ? captureGeometry(target) : undefined,
+      context_hash: result.context_hash, glossary_revision: result.glossary_revision });
   }
 
   async function verifyResidency() {
@@ -598,9 +602,41 @@
     run(record, priority, collectContext(record.img, pages));
   }
 
+  const traceRing = [];
+  const stages = ("server_queue_ms cache_lookup_ms decode_ms detect_ms bubble_detect_ms ocr_primary_ms " +
+    "ocr_retry_ms ocr_retry_count style_ms translate_ms llm_retry_count redraw_ms lama_crop_count " +
+    "typeset_ms webp_encode_ms").split(" ");
+
+  function publishTrace(record, result, decodeStart, visible, hotHit) {
+    const number = value => Number.isFinite(value) && value >= 0 ? value : 0;
+    const trace = { ...record.profile, overlay_decode_ms: visible - decodeStart, overlay_visible: visible,
+      end_to_end_ms: record.end_to_end_ms, cache_status: hotHit ? "hot_hit" :
+        (["ram_hit", "disk_hit", "inflight_hit"].includes(result.cache_status) ? result.cache_status : "miss"),
+      cache_miss_reason: hotHit ? "none" : (["none", "ram_evicted", "disk_missing", "different_settings",
+        "different_image_bytes", "different_capture_geometry", "pipeline_revision", "glossary_revision",
+        "inflight_wait"].includes(result.cache_miss_reason) ? result.cache_miss_reason : "never_prefetched") };
+    for (const field of stages) trace[field] = hotHit ? 0 : number(result.timings?.[field]);
+    for (const field of ["extension_queue_ms", "upload_ms", "download_ms"])
+      trace[field] = hotHit ? 0 : number(result.client?.[field]);
+    if (!hotHit && typeof result.trace_id === "string" && /^[0-9a-f]{24}$/.test(result.trace_id)) {
+      trace.trace_id = result.trace_id;
+      send({ type: "PROFILE", trace });
+    }
+    traceRing.push(Object.freeze(trace));
+    if (traceRing.length > 100) traceRing.shift();
+    const { dataset } = document.documentElement;
+    dataset.ewTraceCount = String(traceRing.length);
+    dataset.ewLastTrace = JSON.stringify(trace);
+    window.dispatchEvent(new CustomEvent("everyweeb-live-trace", { detail: trace }));
+  }
+
   async function run(record, priority, context) {
     const requestId = `${generation}-${++requestSequence}`;
     const startedAt = record.turnStarted ?? performance.now();
+    const capture = performance.now();
+    record.profile = { page_turn_detected: startedAt, canvas_first_paint: record.firstPaint ?? startedAt,
+      canvas_stable: record.stableAt ?? capture, capture_start: capture, capture_end: capture };
+    record.firstPaint = record.stableAt = null;
     record.turnStarted = null;
     record.status = "pending";
     record.priority = priority;
@@ -625,6 +661,7 @@
       const entry = hot.get(key);
       hot.delete(key);
       hot.set(key, entry);
+      record.profile.capture_end = performance.now();
       await show(record, entry, startedAt, requestId, key);
       return;
     }
@@ -655,8 +692,11 @@
       }
       return;
     }
+    if (isStale()) return;
+    record.profile.capture_end = performance.now();
     const message = {
       type: "TRANSLATE_IMAGE",
+      geometry: record.isCanvas ? captureGeometry(record.img) : undefined,
       glossary: { ...chapterGlossary },
       requestId,
       pageId: record.isCanvas ? chapterPathKey() : normalizeHttpUrl(src) || "",
@@ -680,6 +720,7 @@
     if (!isStale() && response?.code === "IMAGE_FETCH_FAILED" && !message.fallbackBase64 && !record.isCanvas) {
       const fallbackBase64 = await readInPage(record.img, src);
       if (fallbackBase64 && !isStale()) {
+        record.profile.capture_end = performance.now();
         response = await send({ ...message, imageUrl: "", fallbackBase64, priority: record.priority });
       }
     }
@@ -743,7 +784,7 @@
         }
       }
       if (maxAlpha < 8 || high.every((value, channel) => value - low[channel] <= BLANK_RANGE)) return "BLANK";
-      return `${(hash >>> 0).toString(16)}:${canvas.width}x${canvas.height}:${paintEpoch.get(canvas)}`;
+      return `${(hash >>> 0).toString(16)}:${canvas.width}x${canvas.height}:${captureGeometry(canvas)}:${paintEpoch.get(canvas)}`;
     } catch (error) {
       // Drawing a cross-origin canvas taints the scratch canvas for good, so start a new one.
       signatureCanvas = signatureContext = null;
@@ -785,10 +826,11 @@
     record.canvasSettleTimer = null;
     record.canvasPendingSig = sig === "BLANK" ? null : sig;
     if (sig === "BLANK") {
-      record.turnStarted = null;
+      record.turnStarted = record.firstPaint = record.stableAt = null;
       return;
     }
     record.turnStarted ??= performance.now();
+    record.firstPaint ??= performance.now();
     scheduleSettle(record);
     if (hot.size && (record.waitManual || autoEnabled) && !record.probingHot && !sig.startsWith("TAINTED:")) {
       record.probingHot = true;
@@ -814,7 +856,7 @@
     if (records.get(record.img) !== record) return;
     const sig = sampleCanvasSignature(record.img);
     if (sig === "BLANK") {
-      record.turnStarted = null;
+      record.turnStarted = record.firstPaint = record.stableAt = null;
       record.canvasPendingSig = null;
       return;
     }
@@ -823,6 +865,7 @@
       scheduleSettle(record);
       return;
     }
+    record.stableAt = performance.now();
     record.canvasSig = sig;
     if (record.waitManual) {
       record.waitManual = false;
@@ -978,6 +1021,7 @@
     mergeGlossary(result.glossary_out);
     ensureLayer(record);
     const { overlay } = record;
+    const decodeStart = performance.now();
     overlay.src = hotUrl || storeHot(key || requestId, result, mime);
     try {
       await overlay.decode();
@@ -997,8 +1041,10 @@
     record.bubbles = Array.isArray(result.bubbles) ? result.bubbles : [];
     renderStudyBubbles(record);
     overlay.classList.add("everyweeb-ready");
-    const elapsedMs = performance.now() - startedAt;
+    const visible = performance.now();
+    const elapsedMs = visible - startedAt;
     record.end_to_end_ms = elapsedMs;
+    publishTrace(record, result, decodeStart, visible, Boolean(hotUrl));
     const total = !result.cached && result.timings?.total_ms ? result.timings.total_ms : elapsedMs;
     const seconds = (total / 1000).toFixed(1);
     const warnCount =

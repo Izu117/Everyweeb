@@ -6,7 +6,7 @@ import argparse
 import asyncio
 import atexit
 import base64
-from collections import OrderedDict
+from collections import Counter, OrderedDict, deque
 from contextlib import suppress
 import ctypes
 from ctypes import wintypes
@@ -18,6 +18,7 @@ import io
 import ipaddress
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -472,6 +473,7 @@ class ResidentLlamaManager:
         self.process = self.client = self.model = None
         self.external_clients: dict[str, httpx.AsyncClient] = {}
         self.job = None
+        self.retry_count = 0
         self.last_extracted_names: dict[str, str] = {}
         atexit.register(self.stop)
 
@@ -645,6 +647,7 @@ class ResidentLlamaManager:
         external_url: str | None = None,
         external_model: str | None = None,
     ) -> dict[str, str]:
+        self.retry_count = 0
         self.last_extracted_names = {}
         active_ext_url = normalize_loopback_llm_url(external_url) or self.external_base_url
         active_ext_model = (external_model or "").strip() or self.external_model
@@ -687,6 +690,8 @@ class ResidentLlamaManager:
                     tagged = translations
                     requested = {key: bubbles[key] for key in leaked}
 
+        if target_lang != "vi":
+            self.retry_count += 1
         target_name = TARGET_LANGUAGE_NAMES.get(target_lang, "English")
         if tagged is not None:
             system = (
@@ -719,6 +724,7 @@ class ResidentLlamaManager:
             except (RuntimeError, ValueError):
                 if len(requested) <= 4:
                     raise
+                self.retry_count += 1
                 translations = await self._translate_chunks(
                     system,
                     examples,
@@ -757,6 +763,7 @@ class ResidentLlamaManager:
             reply = await active_client.post("/v1/chat/completions", json=payload)
             if external and reply.status_code == 400 and "response_format" in payload:
                 # Some older local OpenAI-compatible servers reject strict json_schema; retry with json_object.
+                self.retry_count += 1
                 fallback_payload = {**payload, "response_format": {"type": "json_object"}}
                 reply = await active_client.post("/v1/chat/completions", json=fallback_payload)
             reply.raise_for_status()
@@ -1043,7 +1050,8 @@ def _detect_auto_language(reads, probes):
 async def _read_missed_white_bubble_strips(vision, image, rgb, regions, raw_mask, reads, language):
     use_48px = language == "zh-Hans" and getattr(vision, "has_ocr48px", lambda: False)()
     if not use_48px and not getattr(vision, "has_hayai", lambda: False)():
-        return
+        return 0
+    retries = 0
 
     def without_punctuation(text: str) -> str:
         return "".join(char for char in text if not char.isspace() and not unicodedata.category(char).startswith("P"))
@@ -1056,6 +1064,7 @@ async def _read_missed_white_bubble_strips(vision, image, rgb, regions, raw_mask
         right, left = [], []
         seen = without_punctuation(source)
         for side, box in strips:
+            retries += 1
             if use_48px:
                 strip_region = SimpleNamespace(xyxy=box, lines=[rect_quad(box)])
                 strip_reads = await vision.read_48px_batch(rgb, [strip_region], [(0, box)])
@@ -1069,6 +1078,7 @@ async def _read_missed_white_bubble_strips(vision, image, rgb, regions, raw_mask
                 seen += f" {core}"
         if right or left:
             reads[index] = " ".join([*right, source, *left])
+    return retries
 
 
 def _sfx_display_style(
@@ -1325,12 +1335,15 @@ class LiveEngine:
         stage_started = perf_counter()
         regions, raw_mask = await self.vision.detect(rgb)
         width, height = image.size
+        bubble_ms = 0.0
         if getattr(self.vision, "has_bubble_detector", lambda: False)():
+            bubble_start = perf_counter()
             detections = await asyncio.to_thread(self.vision.detect_bubbles, image)
             regions = group_regions_by_bubbles(regions, detections, width, height)
+            bubble_ms = _elapsed_ms(bubble_start)
         regions = list(regions)
         proposals = await asyncio.to_thread(find_cg_text_candidates, rgb, regions, raw_mask)
-        detect_ms = _elapsed_ms(stage_started)
+        detect_ms = max(0., _elapsed_ms(stage_started) - bubble_ms)
         if raw_mask is not None:
             raw_mask = raw_mask.astype(np.uint8, copy=False)
         located = []
@@ -1341,7 +1354,7 @@ class LiveEngine:
 
         traces = [{"id": f"b{i+1:03d}", "region_class": "uncertain", "reason": "unfit"}
                   for i in range(len(regions))]
-        repair_masks, profile = {}, {"webp_encode_ms": 0.0}
+        repair_masks = {}
         rings = {}
 
         def ring(index, box):
@@ -1402,7 +1415,8 @@ class LiveEngine:
         else:
             language = "ja" if language == "auto" else language
             reads = {index: await asyncio.to_thread(self.vision.read_ja, image, box) for index, box in located}
-        await _read_missed_white_bubble_strips(self.vision, image, rgb, regions, raw_mask, reads, language)
+        primary_ms = _elapsed_ms(stage_started)
+        retry_count = await _read_missed_white_bubble_strips(self.vision, image, rgb, regions, raw_mask, reads, language)
         # Keep second-pass reads out of language selection and Pass-1 retries.
         for region in proposals:
             i = len(regions)
@@ -1414,6 +1428,7 @@ class LiveEngine:
                 # Hayai already retries the contrast variants inside read_batch.
                 variants = (crop,) if has_hayai else chain((crop,), contrast_crops(crop))
                 for variant in variants:
+                    retry_count += 1
                     bounds = (0, 0, *variant.size)
                     if has_hayai:
                         result = await asyncio.to_thread(self.vision.read_hayai_batch, variant, [(i, bounds)])
@@ -1439,6 +1454,7 @@ class LiveEngine:
             traces.append(dict(id=f"b{i+1:03d}", region_class="uncertain",
                                reason="pass2_recovered" if text else reason))
         ocr_ms = _elapsed_ms(stage_started)
+        style_start = perf_counter()
 
         resolved_model = resolve_model(model, self.profile, self.assets_root)
         bubbles, sources, dialogue, sfx_items, skip_indices = [], {}, [], [], set()
@@ -1540,6 +1556,12 @@ class LiveEngine:
                     sources[identity] = f"[SFX] {source}"
 
         translations = {}
+        profile = {
+            "webp_encode_ms": 0.0, "bubble_detect_ms": bubble_ms, "ocr_primary_ms": primary_ms,
+            "ocr_retry_ms": max(0., ocr_ms - primary_ms) if retry_count else 0., "ocr_retry_count": retry_count,
+            "style_ms": _elapsed_ms(style_start), "lama_crop_count": 0, "llm_retry_count": 0,
+            "server_queue_ms": 0., "cache_lookup_ms": 0., "decode_ms": 0.,
+        }
         translate_ms = redraw_ms = typeset_ms = 0.0
         base_glossary = (
             self.en_glossary
@@ -1591,9 +1613,10 @@ class LiveEngine:
                 for result in results:
                     if isinstance(result, BaseException):
                         raise result
-                (translations, translate_ms), ((repaired, _), redraw_ms) = results
+                (translations, translate_ms), ((repaired, redraw_stats), redraw_ms) = results
             else:
-                (repaired, _), redraw_ms = await redraw
+                (repaired, redraw_stats), redraw_ms = await redraw
+            profile["lama_crop_count"] = metric(redraw_stats.get("crop_lama_count"))
         elif sources:
             translations, translate_ms = await _timed(
                 self.llama.translate,
@@ -1608,6 +1631,7 @@ class LiveEngine:
 
         updated_glossary = dict(chapter_glossary)
         if sources:
+            profile["llm_retry_count"] = metric(getattr(self.llama, "retry_count", 0))
             for original, english in getattr(self.llama, "last_extracted_names", {}).items():
                 if len(updated_glossary) >= GLOSSARY_LIMIT:
                     break
@@ -1971,6 +1995,10 @@ class PageJob:
     waiters: dict = field(default_factory=dict)
     hit: str = ""
     lookup_ms: float = 0
+    decode_ms: float = 0
+    queued_at: float = 0
+    queue_ms: float = 0
+    geometry: str = ""
     started: bool = False
     glossary: dict[str, str] = field(default_factory=dict)
     session_id: str = ""
@@ -1982,9 +2010,36 @@ class PageJob:
         self.sessions = {self.session_id: self.glossary}
 
 
+SERVER_FIELDS = """server_queue_ms cache_lookup_ms decode_ms detect_ms bubble_detect_ms ocr_primary_ms
+ocr_retry_ms ocr_retry_count style_ms translate_ms llm_retry_count redraw_ms lama_crop_count typeset_ms
+webp_encode_ms ocr_ms total_ms""".split()
+CLIENT_FIELDS = """page_turn_detected canvas_first_paint canvas_stable capture_start capture_end
+extension_queue_ms upload_ms download_ms overlay_decode_ms overlay_visible end_to_end_ms""".split()
+
+
+def metric(value):
+    return value if type(value) in (float, int) and 0 <= value <= 1e12 else 0
+
+
+def _page_identity(data):
+    try:
+        with Image.open(io.BytesIO(data)) as header:
+            if max(header.size) > MAX_IMAGE_DIMENSION or header.width * header.height > MAX_IMAGE_PIXELS:
+                raise Image.DecompressionBombError()
+            return sha256(data).hexdigest(), header.size
+    except (OSError, ValueError, SyntaxError, EOFError, StructError) as error:
+        raise ValueError("Image is empty or corrupt") from error
+
+
+def page_token(value):
+    return sha256(value.encode()).hexdigest()[:16]
+
+
 class LiveService:
     def __init__(self, engine, language, model, preload):
         self.engine = engine
+        self.traces = deque(maxlen=256)
+        self.history = OrderedDict()
         self.language, self.model, self.preload = language, model, preload
         self.ready = False
         self.reserve = max(1, int(os.getenv("LIVE_QUEUE_RESERVE", "1")))
@@ -2075,7 +2130,9 @@ class LiveService:
         queued = False
         try:
             async with self.decode_slots:
+                decode_start = perf_counter()
                 image, digest = await asyncio.to_thread(_canonical, job.data)
+                job.decode_ms = _elapsed_ms(decode_start)
             job.canonical = digest
             key = self.ram_key(job.key, digest, job.session_id, job.glossary)
             if key is not None and job.cache_generation == self.cache_generation:
@@ -2102,6 +2159,7 @@ class LiveService:
                 if current != previous:
                     raise ModelChanged(current)
             job.image = image
+            job.queued_at = perf_counter()
             self.queue.put_nowait((0 if job.priority == "high" else 1, next(self.sequence), job))
             queued = True
         except Exception as error:
@@ -2123,6 +2181,7 @@ class LiveService:
                 if job.started:
                     continue
                 job.started = True
+                job.queue_ms = _elapsed_ms(job.queued_at)
                 self.queued_pixels -= job.pixels
                 self.queued_bytes -= len(job.data)
                 # Promotion may leave a second queue entry pointing at this job.
@@ -2145,7 +2204,7 @@ class LiveService:
                         async with self.disk_writes:
                             if job.cache_generation == self.cache_generation and job.sessions:
                                 await asyncio.to_thread(self.disk.safe, self.disk.put, job.key, job.canonical,
-                                                        job.page_id, result)
+                                                        job.page_id, result, job.geometry)
                 job.future.set_result(result)
             except asyncio.CancelledError:
                 job.future.cancel()
@@ -2255,6 +2314,7 @@ class LiveService:
         self.aliases.clear()
         self.canonical.clear()
         self.pixel_keys.clear()
+        self.history.clear()
         self.evicted.clear()
         self.cache_sizes.clear()
         self.cache_bytes = 0
@@ -2319,6 +2379,16 @@ class LiveService:
         return settings, hint, refresh
 
     @staticmethod
+    def capture_settings(settings, fields):
+        shape = fields.get("capture_geometry", fields.get("dpr", ""))
+        quality = fields.get("quality", "")
+        if not shape and not quality:
+            return settings
+        # Preserve the key shape and legacy fingerprints for ordinary image requests.
+        fingerprint = sha256(compact([settings[-2], shape, quality]).encode()).hexdigest()
+        return (*settings[:-2], fingerprint, settings[-1])
+
+    @staticmethod
     def revisions(context, glossary):
         return (sha256(compact(context).encode()).hexdigest(),
                 sha256(compact(dict(sorted(glossary.items()))).encode()).hexdigest())
@@ -2352,7 +2422,7 @@ class LiveService:
                     raise ValueError("Invalid SHA-256")
                 if body:
                     pixels = ""
-                key = (body, *revision, *settings)
+                key = (body, *revision, *self.capture_settings(settings, {**fields, **page}))
                 entry = {"page_id": page.get("page_id", ""), "body_sha": body,
                          "ready": self.ram_key(key, pixels, "", {}) is not None}
                 entries.append(entry)
@@ -2383,6 +2453,36 @@ class LiveService:
                     return candidate
         return None
 
+    async def profiler(self, request):
+        if request.method == "POST":
+            try:
+                limit = 64 * 1024
+                if (request.content_length or 0) > limit:
+                    raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=request.content_length)
+                body = bytearray()
+                async for chunk in request.content.iter_chunked(8192):
+                    size = len(body) + len(chunk)
+                    if size > limit:
+                        raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=size)
+                    body.extend(chunk)
+                data = json.loads(body)
+                if not isinstance(data, dict):
+                    raise ValueError
+                token = page_token(str(data.get("page_id", "")))
+            except ValueError:
+                raise web.HTTPBadRequest()
+            for row in reversed(self.traces):
+                if (row["trace_id"] == data["trace_id"] if data.get("trace_id") else row["page_id"] == token):
+                    row.update({k: metric(data[k]) for k in CLIENT_FIELDS if k in data})
+                    return web.json_response({"merged": True})
+            return web.json_response({"merged": False})
+        rows = list(self.traces)
+        index = math.ceil(.95 * len(rows)) - 1
+        summary = dict(count=len(rows), by_cache_status=Counter(r["cache_status"] for r in rows),
+                       p95={k: sorted(r[k] for r in rows)[index] if rows else 0
+                            for k in SERVER_FIELDS + CLIENT_FIELDS if k.endswith("_ms")})
+        return web.json_response(dict(traces=rows, summary=summary))
+
     async def translate(self, request, *, retry=None):
         try:
             if retry is None:
@@ -2393,6 +2493,7 @@ class LiveService:
                 retry = None
             scope = self.cache_scope()
             settings, hint, refresh = await self.settings(fields, discovered)
+            settings = self.capture_settings(settings, fields)
             priority = _field(fields, "priority", ("high", "prefetch"), "high")
             context, glossary = _context(fields), _glossary(fields)
             session = _session_id(fields)
@@ -2404,7 +2505,10 @@ class LiveService:
             omit = (str(fields.get("precache_only")).lower() in ("1", "true")
                     or str(fields.get("return_image")).lower() in ("0", "false"))
             started = perf_counter()
-            body = (await asyncio.to_thread(sha256, data)).hexdigest()
+            body, dimensions = await asyncio.to_thread(_page_identity, data)
+            pixels = dimensions[0] * dimensions[1]
+        except Image.DecompressionBombError:
+            return web.json_response({"error": "Image exceeds allowed pixels"}, status=413)
         except (ValueError, BadHttpMessage, AssertionError) as error:
             return web.json_response({"error": str(error) or "Invalid page request"}, status=400)
 
@@ -2416,6 +2520,9 @@ class LiveService:
                     reason = "glossary_revision" if prior[2] != key[2] else "different_settings"
                     break
         canonical = ""
+        decode_ms = queue_ms = 0.
+        token = page_token(page_id or body)
+        geometry = page_token(compact([dimensions, fields.get("capture_geometry", fields.get("dpr", ""))]))
         generation = self.cache_generation
 
         def respond(result, status, resident_key, elapsed):
@@ -2430,16 +2537,49 @@ class LiveService:
                 output.pop("image_base64", None)
             timings = dict(result.get("timings", {}))
             if self.metadata:
-                timings.setdefault("webp_encode_ms", 0.0)
+                digest = canonical or self.canonical.get(resident_key) or body
+                previous = self.history.get(token)
+                why = reason
+                if previous and page_id:
+                    old, shape, pixels_hash = previous
+                    if old[-1] != key[-1]:
+                        why = "pipeline_revision"
+                    elif old[2] != key[2]:
+                        why = "glossary_revision"
+                    elif geometry != shape:
+                        why = "different_capture_geometry"
+                    elif old[1:] != key[1:]:
+                        why = "different_settings"
+                    elif pixels_hash != digest:
+                        why = "different_image_bytes"
+                    elif self.disk.enabled:
+                        why = "disk_missing"
+                if key in self.evicted or reason == "ram_evicted":
+                    why = "ram_evicted"
+                self.history[token] = key, geometry, digest
+                self.history.move_to_end(token)
+                if len(self.history) > 2048:
+                    self.history.popitem(last=False)
+                timings.update({k: metric(timings.get(k)) if status == "miss" else 0 for k in SERVER_FIELDS})
+                timings["decode_ms"] = decode_ms
+                timings["server_queue_ms"] = queue_ms if status == "miss" else 0
+                timings["total_ms"] = _elapsed_ms(started)
+                elapsed = max(0., elapsed - decode_ms)
                 timings["cache_lookup_ms"] = elapsed
                 output.update(cache_status=status, cache_lookup_ms=elapsed, page_id=page_id,
                               cache_miss_reason="none" if output["cached"] else
-                              ("inflight_wait" if status == "inflight_hit" else reason),
+                              ("inflight_wait" if status == "inflight_hit" else why),
                               canonical_pixel_hash=self.aliases.get(body) or canonical,
                               body_sha=body, cache_body_sha=resident_key[0], context_hash=resident_key[1],
                               glossary_revision=resident_key[2], pipeline_revision=self.pipeline)
+                output["trace_id"] = secrets.token_hex(12)
+                self.traces.append(dict(trace_id=output["trace_id"], page_id=token, cache_status=status,
+                                        cache_miss_reason=output["cache_miss_reason"],
+                                        **{k: timings[k] for k in SERVER_FIELDS}, **dict.fromkeys(CLIENT_FIELDS, 0)))
             else:
-                timings.pop("webp_encode_ms", None)
+                for name in SERVER_FIELDS:
+                    if name not in ("detect_ms", "ocr_ms", "redraw_ms", "translate_ms", "typeset_ms", "total_ms"):
+                        timings.pop(name, None)
             if timings:
                 output["timings"] = timings
             return web.json_response(output)
@@ -2484,7 +2624,7 @@ class LiveService:
                             and terms.items() <= glossary.items()):
                         disk_key = prior
                         break
-            rows = await asyncio.to_thread(self.disk.safe, self.disk.lookup, [(disk_key, canonical, page_id)])
+            rows = await asyncio.to_thread(self.disk.safe, self.disk.lookup, [(disk_key, canonical, page_id, geometry)])
             disk_hit, why = rows[0] if rows else (None, "disk_missing")
             if disk_hit and generation == self.cache_generation:
                 result, digest = disk_hit
@@ -2494,7 +2634,7 @@ class LiveService:
                     canonical = digest
                     self.remember(disk_key, digest, result, size, sessions)
                     return respond(result, "disk_hit", disk_key, _elapsed_ms(started))
-            if why != "never_prefetched":
+            if why != "never_prefetched" and reason != "ram_evicted":
                 reason = why
 
         hit = ram_hit()
@@ -2503,15 +2643,6 @@ class LiveService:
         job = pending()
         is_new = job is None
         if is_new:
-            try:
-                with Image.open(io.BytesIO(data)) as header:
-                    pixels = header.width * header.height
-                    if max(header.size) > MAX_IMAGE_DIMENSION or pixels > MAX_IMAGE_PIXELS:
-                        raise Image.DecompressionBombError()
-            except Image.DecompressionBombError:
-                return web.json_response({"error": "Image exceeds allowed pixels"}, status=413)
-            except (OSError, ValueError, SyntaxError, EOFError, StructError):
-                return web.json_response({"error": "Image is empty or corrupt"}, status=400)
             waiting = self.queue.qsize() + sum(not task.done() for task in self.preparing)
             if (waiting >= self.queue.maxsize or (priority == "prefetch" and waiting >= 24)
                     or self.queued_bytes + len(data) > self.max_queue_bytes
@@ -2521,7 +2652,9 @@ class LiveService:
                 if pixels <= self.max_queue_pixels and (self.cache or self.disk.enabled):
                     try:
                         async with self.decode_slots:
+                            decode_start = perf_counter()
                             decoded, canonical = await asyncio.to_thread(_canonical, data)
+                            decode_ms = _elapsed_ms(decode_start)
                             del decoded
                     except InvalidPageImage as error:
                         return web.json_response({"error": str(error)}, status=400)
@@ -2535,7 +2668,7 @@ class LiveService:
                 return web.json_response({"error": "Server queue full"}, status=503)
             job = PageJob(key, data, pixels, context, asyncio.get_running_loop().create_future(),
                           priority, self.cache_generation, canonical=canonical,
-                          page_id=page_id, glossary=glossary, session_id=session, refresh_model=refresh)
+                          page_id=page_id, geometry=geometry, glossary=glossary, session_id=session, refresh_model=refresh)
             self.queued_pixels += pixels
             self.queued_bytes += len(data)
             self.inflight[(job.cache_generation, key, refresh)] = job
@@ -2568,6 +2701,8 @@ class LiveService:
         finally:
             job.waiters.pop(id(request), None)
         canonical = job.canonical
+        if is_new:
+            decode_ms, queue_ms = job.decode_ms, job.queue_ms
         return respond(result, job.hit or ("miss" if is_new else "inflight_hit"), job.key, lookup + job.lookup_ms)
 
 
@@ -2606,6 +2741,8 @@ def create_app(
     app.router.add_get("/v1/external-models", service.external_models)
     app.router.add_post("/cache/check", service.check)
     app.router.add_post("/v1/cache/clear", service.clear_cache)
+    app.router.add_get("/v1/profiler/traces", service.profiler)
+    app.router.add_post("/v1/profiler/traces", service.profiler)
     app.router.add_post("/v1/translate-page", service.translate)
     return app
 

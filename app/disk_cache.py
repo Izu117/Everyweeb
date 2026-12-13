@@ -64,11 +64,11 @@ class DiskCache:
             total -= row["render_bytes"] + len(row["metadata"].encode())
             self.remove(db, row)
 
-    def put(self, key, pixels, page_id, result):
+    def put(self, key, pixels, page_id, result, geometry=""):
         body, _, glossary, language, mode, model, sfx, target = key[:8]
         pipeline = key[-1]
         page_id = sha256(page_id.encode()).hexdigest() if page_id else ""
-        metadata = dict(result)
+        metadata = dict(result, _geometry=geometry)
         encoded = metadata.pop("image_base64", None)
         raw = base64.b64decode(encoded, validate=True) if encoded else b""
         digest = sha256(raw).hexdigest()
@@ -94,9 +94,9 @@ class DiskCache:
 
     def lookup(self, requests, check=False):
         with self.database() as db:
-            return [self.read(db, *query, check) for query in requests]
+            return [self.read(db, *query, check=check) for query in requests]
 
-    def read(self, db, key, pixels, page_id, check):
+    def read(self, db, key, pixels, page_id, geometry="", check=False):
         page_id = sha256(page_id.encode()).hexdigest() if page_id else ""
         column = "canonical_pixel_hash" if pixels else "body_sha"
         settings = sha256(json.dumps(key[1:]).encode()).hexdigest()
@@ -112,14 +112,19 @@ class DiskCache:
                 return None, "never_prefetched"
             other = db.execute("SELECT * FROM pages WHERE body_sha=? ORDER BY last_access DESC LIMIT 1",
                                (key[0],)).fetchone()
+            if not other and page_id:
+                other = db.execute("SELECT * FROM pages WHERE page_id=? ORDER BY last_access DESC LIMIT 1",
+                                   (page_id,)).fetchone()
             if other:
                 if other["pipeline_revision"] != key[-1]:
                     return None, "pipeline_revision"
                 if other["glossary_revision"] != key[2]:
                     return None, "glossary_revision"
-                return None, "different_settings"
-            if page_id and db.execute("SELECT 1 FROM pages WHERE page_id=?", (page_id,)).fetchone():
-                return None, "different_image_bytes"
+                if geometry and page_id and other["page_id"] == page_id:
+                    shape = json.loads(other["metadata"]).get("_geometry")
+                    if shape and shape != geometry:
+                        return None, "different_capture_geometry"
+                return None, "different_settings" if other["settings"] != settings else "different_image_bytes"
             return None, "never_prefetched"
         try:
             raw = b""
@@ -129,6 +134,7 @@ class DiskCache:
                 if len(raw) != row["render_bytes"] or sha256(raw).hexdigest() != row["sha256"]:
                     raise ValueError("Invalid cached render")
             result = json.loads(row["metadata"])
+            result.pop("_geometry", None)
             if not check:
                 result["image_base64"] = base64.b64encode(raw).decode("ascii") if raw else None
         except (OSError, ValueError, TypeError):

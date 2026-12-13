@@ -1,0 +1,90 @@
+<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
+<style>
+body { margin:0; }
+section { height:1050px; position:relative; }
+.source { display:block; width:360px; height:420px; }
+aside { position:fixed; top:80px; left:50px; width:180px; height:50px; background:red; z-index:100; }
+</style><body>
+<script>
+const mode = location.pathname.slice(1);
+const modes = ["img200","canvas200","lookahead5","tiled_settle","repaint_same","hud_canvas",
+               "tainted_canvas","zoom_dpr","near_identical","rapid_turn"];
+const channel = 90 + modes.indexOf(mode);
+const traces = [], pages = [];
+let wrongOverlays = 0;
+window.addEventListener("everyweeb-live-trace", e => {
+  traces.push(e.detail);
+  if (mode === "tainted_canvas") return;
+  for (const img of document.querySelectorAll("img.everyweeb-ready")) {
+    const source = img.closest("section")?.querySelector(".source");
+    if (!source || pixel(img,202,232) !== pixel(source,202,232)) wrongOverlays++;
+  }
+});
+function paint(canvas, id, tile = -1) {
+  const c = canvas.getContext("2d");
+  c.save();
+  if (tile >= 0) {
+    c.beginPath();
+    c.rect(0, tile * 105, 360, 105);
+    c.clip();
+  }
+  c.fillStyle = "rgb(" + (mode === "near_identical" ? 1 : id) + "," + channel + ",185)";
+  c.fillRect(0,0,360,420);
+  c.fillStyle = "#fff";
+  c.fillRect(20,150,320,180);
+  c.fillStyle = "#000";
+  c.font = "24px sans-serif";
+  c.fillText("Page " + id, 60,240);
+  c.fillStyle = "rgb(" + id + ",22,77)";
+  c.fillRect(200,230,5,5);
+  c.restore();
+}
+function turn(id) {
+  paint(pages[0], id);
+}
+function pixel(img, x, y) {
+  const scratch = document.createElement("canvas");
+  const c = scratch.getContext("2d");
+  c.drawImage(img, x, y, 1, 1, 0, 0, 1, 1);
+  return [...c.getImageData(0,0,1,1).data].slice(0,3).join();
+}
+function overlay(index) {
+  const src = pages[index];
+  const rect = src.getBoundingClientRect();
+  const img = [...document.querySelectorAll("img.everyweeb-ready")].find(el => {
+    const box = el.getBoundingClientRect();
+    return Math.abs(box.top-rect.top)<1 && Math.abs(box.left-rect.left)<1 &&
+      Math.abs(box.width-rect.width)<1 && Math.abs(box.height-rect.height)<1;
+  });
+  if (!img || !img.complete || !img.naturalWidth) return null;
+  return [pixel(img, 202,232), pixel(img,10,50), pixel(img,90,100)];
+}
+for (let i = 0; i < (mode === "img200" ? 200 : mode === "lookahead5" ? 5 : 1); ++i) {
+  const section = document.body.appendChild(document.createElement("section"));
+  const canvas = document.createElement("canvas");
+  canvas.width = 360;
+  canvas.height = 420;
+  let src = canvas;
+  if (mode === "tainted_canvas") {
+    const img = new Image();
+    img.onload = () => canvas.getContext("2d").drawImage(img, 0, 0);
+    img.src = new URLSearchParams(location.search).get("cross") + "/art.svg";
+  } else if (mode === "tiled_settle") {
+    window.startTiles = () => {
+      for (let j=0;j<4;j++) setTimeout(() => {
+        paint(canvas, 1, j);
+        if (j===3) window.finished = performance.now();
+      }, j*65);
+    };
+  } else {
+    paint(canvas, i+1);
+    if (mode === "img200") {
+      src = new Image();
+      src.src = canvas.toDataURL();
+    }
+  }
+  src.className = "source";
+  pages.push(section.appendChild(src));
+}
+if (mode === "hud_canvas") document.body.appendChild(document.createElement("aside")).textContent = "HUD";
+</script>

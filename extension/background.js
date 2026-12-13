@@ -115,8 +115,9 @@ function combineSignals(signalA, timeoutMs) {
   return controller.signal;
 }
 
-async function callServer(path, options, timeoutMs, signal) {
+async function callServer(path, options, timeoutMs, signal, profile) {
   const base = await getServerUrl();
+  const sent = performance.now();
   let response;
   try {
     response = await fetch(base + path, { ...options, redirect: "error", signal: combineSignals(signal, timeoutMs) });
@@ -124,6 +125,7 @@ async function callServer(path, options, timeoutMs, signal) {
     if (error.name === "TimeoutError") throw new Error(t("errTimeout"));
     throw new Error(t("errServerUnreachable"));
   }
+  const headersAt = performance.now();
   let body = null;
   try {
     body = await response.json();
@@ -136,6 +138,12 @@ async function callServer(path, options, timeoutMs, signal) {
     throw new Error(`${statusText}${detail ? `: ${detail}` : ""}`);
   }
   if (!body) throw new Error(t("errUnreadableResponse"));
+  if (profile) {
+    // Fetch exposes headers, not the last uploaded byte. Remove server residence from TTFB.
+    profile.upload_ms = Math.max(0, headersAt - sent - (body.timings?.total_ms || 0));
+    profile.download_ms = performance.now() - headersAt;
+    body.client = profile;
+  }
   return body;
 }
 
@@ -362,6 +370,7 @@ function sanitizeGlossary(value) {
 }
 
 async function translate(job) {
+  const profile = { extension_queue_ms: performance.now() - job.queuedAt };
   const { signal } = job.controller;
   const bytes = await loadImageBytes(job.payload, job.senderTabUrl, signal);
   if (bytes.length > MAX_IMAGE_BYTES) throw new Error(t("errImageTooLarge"));
@@ -379,6 +388,7 @@ async function translate(job) {
     page_id: job.payload.pageId,
     precache_only: Boolean(job.payload.precacheOnly),
     priority: job.priority,
+    capture_geometry: job.payload.geometry,
     context: Array.isArray(context) ? context.slice(-10) : [],
     glossary: sanitizeGlossary(job.payload.glossary),
     session_id: sessionId,
@@ -397,7 +407,8 @@ async function translate(job) {
       body: JSON.stringify(requestBody),
     },
     TRANSLATE_TIMEOUT_MS,
-    signal
+    signal,
+    profile
   );
   if (result.status !== "ok") {
     throw new Error(result.error || result.message || t("errTranslateFailed"));
@@ -506,6 +517,7 @@ function enqueue(payload, tabId, senderTabUrl, sendResponse) {
     dropJobs((job) => job.tabId === tabId && job.generation !== generation);
   }
   queue.push({
+    queuedAt: performance.now(),
     payload,
     tabId,
     senderTabUrl,
@@ -582,6 +594,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return reply(callServer("/cache/check", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ pages: message.pages, settings: message.settings }),
+      }, CLEAR_TIMEOUT_MS));
+    case "PROFILE":
+      return reply(callServer("/v1/profiler/traces", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(message.trace),
       }, CLEAR_TIMEOUT_MS));
     case "TRANSLATE_IMAGE":
       enqueue(message, tabId, sender.tab?.url || "", sendResponse);
