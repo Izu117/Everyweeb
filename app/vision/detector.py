@@ -16,6 +16,7 @@ import unicodedata
 
 import cv2
 import numpy as np
+from PIL import Image
 
 from app.assets import sha256_file
 from app.profiles import VISION_ASSETS
@@ -227,6 +228,7 @@ class _Region:
     lines: list
     bubble_box: tuple | None = None
     is_free_text: bool = False
+    glyph_count: int = 0
 
 
 def _line_order(line):
@@ -281,15 +283,140 @@ def sort_manga_regions(regions, height):
     ]
 
 
+def crop_deskewed_polygon(image, quad_or_box, pad=4):
+    """Rectify convex tilted lines, keeping vertical writing upright."""
+    points = np.asarray(quad_or_box, np.float32)
+    if points.size == 4:
+        points = rect_quad(points.ravel()).astype(np.float32)
+    points = points.reshape(-1, 2)
+    lo, hi = points.min(axis=0), points.max(axis=0)
+    if len(points) == 4 and cv2.isContourConvex(points) and cv2.contourArea(points) >= 40:
+        edges = np.roll(points, -1, axis=0)-points
+        w, h = np.linalg.norm(edges, axis=1).reshape(2, 2).mean(axis=0).round().astype(int)
+        angle = abs(math.degrees(math.atan2(*edges[0][::-1])))
+        if (5 <= angle % 90 <= 85 and min(w, h) >= 4 and max(w, h) <= 40*min(w, h)
+                and max(w, h) <= 2*max(image.size)):
+            target = rect_quad((pad, pad, pad+w-1, pad+h-1)).astype(np.float32)
+            transform = cv2.getPerspectiveTransform(points, target)
+            return Image.fromarray(cv2.warpPerspective(np.asarray(image), transform, (w+2*pad, h+2*pad),
+                                                       borderMode=cv2.BORDER_REPLICATE))
+    return image.crop(_clamp((*np.floor(lo-pad), *np.ceil(hi+pad)), *image.size))
+
+
+def _compatible(first, second):
+    def geometry(line):
+        _, (w, h), angle = cv2.minAreaRect(np.asarray(line, np.float32).reshape(-1, 2))
+        return max(1, min(w, h)), angle+(90 if h > w else 0), max(w, h)/max(1, min(w, h))
+    a, u, p = geometry(first)
+    b, v, q = geometry(second)
+    return max(a, b) < 2.2*min(a, b) and (min(p, q) < 1.4 or abs((u-v+90) % 180-90) < 40)
+
+
+def _glyph_slots(points, component_ids, axis):
+    # Project actual ink so tilted bounding boxes don't join adjacent letters.
+    _, indices = np.unique(component_ids, return_inverse=True)
+    positions = points @ axis
+    starts = np.full(indices.max()+1, np.inf)
+    ends = np.full_like(starts, -np.inf)
+    np.minimum.at(starts, indices, positions)
+    np.maximum.at(ends, indices, positions)
+    proximity = .45 * np.median(ends - starts + 1)
+    slots = []
+    for left, right in sorted(zip(starts, ends)):
+        if slots:
+            lo, hi = slots[-1]
+            if left <= hi or (left + right - lo - hi) / 2 < proximity:
+                slots[-1] = (lo, max(hi, right))
+                continue
+        slots.append((left, right))
+    return np.mean(slots, axis=1)
+
+
+def find_cg_text_candidates(rgb, existing_regions, raw_mask=None, *, max_candidates=6):
+    """Propose aligned, similarly sized components. No proposal authorizes erasure."""
+    h, w = rgb.shape[:2]
+    if min(h, w) < 12 or max_candidates <= 0:
+        return []
+    occupied = [getattr(region, "xyxy", region) for region in existing_regions]
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+    local = cv2.blur(lab, (23, 23))
+    delta = cv2.absdiff(lab, local)
+    white = rgb.min(axis=2) >= 226
+    chroma = lab[:, :, 1:].astype(np.int16)-local[:, :, 1:]
+    masks = [white, chroma.max(axis=2) > 32, chroma.min(axis=2) < -32,
+             (lab[:, :, 0] < 95) & (delta[:, :, 0] > 45)]
+    if raw_mask is not None and raw_mask.shape == (h, w):
+        masks.append(raw_mask > 0)
+    found = []
+    for binary in masks:
+        if not binary.any() or binary.mean() > .65:
+            continue
+        n, labels, stats, centers = cv2.connectedComponentsWithStats(binary.astype(np.uint8))
+        groups = {}
+        for i, (x, y, cw, ch, area) in enumerate(stats[1:], 1):
+            size = max(cw, ch)
+            if (area >= 14 and 7 <= size <= min(220, max(w, h)*.35) and min(cw, ch) >= .16*size
+                    and .09 <= area/(cw*ch) <= 1):
+                groups.setdefault(round(math.log2(size)), []).append(i)
+        for scale, ids in groups.items():
+            if not 3 <= len(ids) <= 1200:
+                continue
+            size = 2**scale
+            chosen = np.isin(labels, ids).astype(np.uint8)
+            joined = cv2.dilate(chosen, np.ones((size+1, size+1), np.uint8))
+            _, chains = cv2.connectedComponents(joined)
+            members = {}
+            for i in ids:
+                x, y = np.rint(centers[i]).astype(int)
+                members.setdefault(chains[y, x], []).append(i)
+            for key, chain in members.items():
+                if not key or not 3 <= len(chain) <= 48:
+                    continue
+                # Exclude regular halftone grids and long parallel hatching.
+                dims = stats[chain, 2:4]
+                if np.all(dims.min(axis=1) < .23*dims.max(axis=1)):
+                    continue
+                pts = centers[chain].astype(np.float32)
+                axis = cv2.fitLine(pts, cv2.DIST_L2, 0, .01, .01).ravel()[:2]
+                spread = np.std(pts @ [-axis[1], axis[0]])
+                if spread > .24*size:
+                    continue
+                x, y = stats[chain, :2].min(axis=0)
+                r, b = (stats[chain, :2]+stats[chain, 2:4]).max(axis=0)
+                box = _clamp((x-2, y-2, r+2, b+2), w, h)
+                if any(_matches_text(box, other) for other in occupied):
+                    continue
+                a, c, d, e = box
+                seed = np.isin(labels[c:e, a:d], chain)
+                pixels = rgb[c:e, a:d][seed]
+                if pixels.std(axis=0).max() > 42:
+                    continue
+                points = np.column_stack(np.where(seed)[::-1]).astype(np.float32)+(a, c)
+                slots = _glyph_slots(points, labels[c:e, a:d][seed], axis)
+                gaps = np.diff(slots)
+                if len(slots) < 2 or gaps.min() < .28*size or gaps.max() > 2.2*size:
+                    continue
+                rect = cv2.minAreaRect(points.astype(np.float32))
+                if max(rect[1]) < 1.8*min(rect[1]):
+                    continue
+                quad = cv2.boxPoints(rect)
+                quad = np.roll(quad, -np.argmin(quad.sum(axis=1)), axis=0)
+                region = _Region(box, [quad], is_free_text=True)
+                region.cg_seed = seed.astype(np.uint8)*255
+                region.glyph_count = len(slots)
+                found.append(region)
+                occupied.append(box)
+                if len(found) >= max_candidates:
+                    return found
+    return found
+
+
 def group_regions_by_bubbles(ctd_regions, detections, width, height):
     bubbles = [_clamp(box, width, height) for box in detections.get("bubbles", ())]
 
     def parent(box):
-        index = max(
-            range(len(bubbles)),
-            key=lambda i: (containment_ratio(box, bubbles[i]), -_area(bubbles[i])),
-            default=None,
-        )
+        index = max(range(len(bubbles)), key=lambda i: (containment_ratio(box, bubbles[i]), -_area(bubbles[i])),
+                    default=None)
         return index if index is not None and containment_ratio(box, bubbles[index]) >= 0.50 else None
 
     regions, by_parent = [], {}
@@ -299,28 +426,23 @@ def group_regions_by_bubbles(ctd_regions, detections, width, height):
             continue
         index = parent(box)
         if index is None:
-            regions.append(
-                _Region(
-                    box,
-                    region.lines,
-                    getattr(region, "bubble_box", None),
-                    getattr(region, "is_free_text", False),
-                )
-            )
+            regions.append(_Region(box, region.lines, getattr(region, "bubble_box", None),
+                                   getattr(region, "is_free_text", False)))
         else:
             by_parent.setdefault(index, []).append((box, region.lines))
 
     for index, parts in by_parent.items():
-        boxes, lines = zip(*parts)
-        bounds = tuple(bound(values) for bound, values in zip((min, min, max, max), zip(*boxes)))
-        by_parent[index] = _merged_region(
-            bounds,
-            [line for group in lines for line in group],
-            bubbles[index],
-            width,
-            height,
-        )
-        regions.append(by_parent[index])
+        groups = []
+        for box, lines in parts:
+            for line in (lines if len(lines) else [rect_quad(box)]):
+                group = next((g for g in groups if all(_compatible(line, peer) for peer in g)), None)
+                if group is None:
+                    groups.append([line])
+                else:
+                    group.append(line)
+        merged = [_merged_region(parts[0][0], group, bubbles[index], width, height) for group in groups]
+        regions.extend(merged)
+        by_parent[index] = max(merged, key=lambda item: _area(item.xyxy))
 
     for kind in ("text_bubbles", "text_free"):
         for coords in detections.get(kind, ()):
@@ -339,7 +461,8 @@ def group_regions_by_bubbles(ctd_regions, detections, width, height):
                     existing.is_free_text = True
                 continue
             existing = by_parent.get(index)
-            if existing is not None:
+            if existing is not None and all(_compatible(line, rect_quad(box)) for line in existing.lines):
+                # A missed column in a known balloon belongs to that same OCR crop.
                 merged = _merged_region(existing.xyxy, [*existing.lines, rect_quad(box)], bubble, width, height)
                 existing.xyxy, existing.lines = merged.xyxy, merged.lines
             else:
@@ -375,7 +498,6 @@ def normalize_read(value):
 
 
 def contrast_crops(crop):
-    from PIL import Image
     gray = np.asarray(crop.convert("L"))
     color = np.asarray(crop.convert("RGB"))
     if np.ptp(color, axis=2).mean() < 10 and np.median(gray) >= 205:
@@ -383,6 +505,12 @@ def contrast_crops(crop):
     enhanced = cv2.createCLAHE(clipLimit=2, tileGridSize=(4, 4)).apply(gray)
     for pixels in (enhanced, 255-enhanced):
         yield Image.fromarray(pixels).convert("RGB")
+    lab = cv2.cvtColor(color, cv2.COLOR_RGB2LAB)
+    for channel in cv2.split(lab)[1:]:
+        if np.ptp(channel) >= 10:
+            opponent = cv2.normalize(channel, None, 0, 255, cv2.NORM_MINMAX)
+            for pixels in (opponent, 255 - opponent):
+                yield Image.fromarray(pixels).convert("RGB")
 
 
 class HayaiOcrEngine:
@@ -433,9 +561,8 @@ class HayaiOcrEngine:
             )
             self.processor = processor_cls(image_processor=image_processor, tokenizer=tokenizer)
 
-    def read_batch(self, image, boxes, *, batch_size: int = 32):
-        width, height = image.size
-        crops = [image.crop(_clamp((x0 - 4, y0 - 4, x1 + 4, y1 + 4), width, height)) for x0, y0, x1, y1 in boxes]
+    def read_batch(self, image, boxes, *, batch_size: int = 32, quads=None):
+        crops = [crop_deskewed_polygon(image, quad) for quad in (boxes if quads is None else quads)]
         if not crops:
             return []
 
@@ -450,7 +577,7 @@ class HayaiOcrEngine:
 
         results = recognize(crops)
         retries = {i: iter(contrast_crops(crop)) for i, crop in enumerate(crops) if not results[i]}
-        for _ in range(2):
+        while retries:
             batch = {i: variant for i, variants in retries.items()
                      if not results[i] and (variant := next(variants, None)) is not None}
             if not batch:

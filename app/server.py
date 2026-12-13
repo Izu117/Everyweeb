@@ -13,7 +13,7 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from hashlib import sha256
 from html import escape
-from itertools import count
+from itertools import chain, count
 import io
 import ipaddress
 import json
@@ -61,7 +61,7 @@ from app.lettering.typeset_en import (
     normalize_sfx,
     render_sfx_items,
 )
-from app.profiles import LLM_CATALOG, MODEL_IDS, PROFILES, HardwareProfile, profile_names
+from app.profiles import OFL_FONTS, LLM_CATALOG, MODEL_IDS, PROFILES, HardwareProfile, profile_names
 from app.runtime import ROOT, compact, configure_local_env, objects, read_json
 from app.vision.bubble_geometry import intersection_area, pixel_box
 from app.vision.detector import (
@@ -73,7 +73,11 @@ from app.vision.detector import (
     BubbleDetector,
     HayaiOcrEngine,
     interjection,
+    contrast_crops,
+    crop_deskewed_polygon,
     detect_ctd_regions,
+    find_cg_text_candidates,
+    normalize_read,
     group_regions_by_bubbles,
     load_ctd,
     load_upstream_namespace,
@@ -130,7 +134,7 @@ DEFAULT_VI_GLOSSARY = {
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_IMAGE_DIMENSION = 65_535
 MAX_BODY = 64 * 1024 * 1024
-PIPELINE_REVISION = "everyweeb-v3"
+PIPELINE_REVISION = "everyweeb-v3-p2"
 GLOSSARY_LIMIT = 48
 SERVICE_KEY = web.AppKey("everyweeb_live_service")
 HIRAGANA = re.compile(r"[\u3041-\u309f]")
@@ -886,7 +890,9 @@ class LiveVision:
             return {}
         self.load_hayai()
         batch_size = 8 if self.profile.preload_mode == "minimal" else (16 if self.profile.preload_mode == "lazy_ocr" else 32)
-        reads = self.hayai.read_batch(image, [box for _, box in located], batch_size=batch_size)
+        # Each crop may be an axis-aligned box or a four-point polygon.
+        crops = [geometry for _, geometry in located]
+        reads = self.hayai.read_batch(image, crops, batch_size=batch_size)
         return {index: text for (index, _), text in zip(located, reads)}
 
     async def load_detector(self):
@@ -1157,7 +1163,10 @@ def _lettering_bubble(bubble, region, size, language):
         "id": bubble["id"],
         "text": bubble["text"],
         "kind": "dialogue",
-        **{key: bubble[key] for key in ("region_class", "fg_color", "bg_color", "outline_color", "stroke_color")
+        **{key: bubble[key] for key in (
+            "region_class", "font_family", "fg_color", "bg_color", "outline_color", "stroke_color",
+            "stroke_layers", "fill_type", "fill_colors", "shadow_offset", "shadow_color",
+            "glow_radius", "glow_color", "rotation_deg", "slant_deg")
            if key in bubble},
         "box": [value / size[index % 2] for index, value in enumerate(bubble["box"])],
         "ctd_polygon": polygon,
@@ -1319,6 +1328,8 @@ class LiveEngine:
         if getattr(self.vision, "has_bubble_detector", lambda: False)():
             detections = await asyncio.to_thread(self.vision.detect_bubbles, image)
             regions = group_regions_by_bubbles(regions, detections, width, height)
+        regions = list(regions)
+        proposals = await asyncio.to_thread(find_cg_text_candidates, rgb, regions, raw_mask)
         detect_ms = _elapsed_ms(stage_started)
         if raw_mask is not None:
             raw_mask = raw_mask.astype(np.uint8, copy=False)
@@ -1349,7 +1360,16 @@ class LiveEngine:
 
         stage_started = perf_counter()
         has_ocr48px = getattr(self.vision, "has_ocr48px", lambda: False)
-        if getattr(self.vision, "has_hayai", lambda: False)():
+        has_hayai = getattr(self.vision, "has_hayai", lambda: False)()
+        if has_hayai:
+            def hayai_batch(targets):
+                crops = []
+                for i, box in targets:
+                    lines = getattr(regions[i], "lines", ())
+                    tilted = len(lines) == 1 and 5 <= cg.line_angle(lines[0]) % 90 <= 85
+                    crops.append((i, lines[0] if tilted else box))
+                return self.vision.read_hayai_batch(image, crops)
+
             def dialogue_targets(candidates):
                 return [
                     (index, box)
@@ -1363,9 +1383,9 @@ class LiveEngine:
                 reads = await self.vision.read_48px_batch(rgb, regions, zh_targets) if zh_targets else {}
                 hayai_targets = [(index, box) for index, box in located if not reads.get(index)]
                 if hayai_targets:
-                    reads.update(await asyncio.to_thread(self.vision.read_hayai_batch, image, hayai_targets))
+                    reads.update(await asyncio.to_thread(hayai_batch, hayai_targets))
             else:
-                reads = await asyncio.to_thread(self.vision.read_hayai_batch, image, located)
+                reads = await asyncio.to_thread(hayai_batch, located)
                 if language == "auto":
                     probes = [(index, box) for index, box in located if not is_sfx_region(index, box, reads.get(index, ""))]
                     language = _detect_auto_language(reads, probes) or "ja"
@@ -1383,6 +1403,41 @@ class LiveEngine:
             language = "ja" if language == "auto" else language
             reads = {index: await asyncio.to_thread(self.vision.read_ja, image, box) for index, box in located}
         await _read_missed_white_bubble_strips(self.vision, image, rgb, regions, raw_mask, reads, language)
+        # Keep second-pass reads out of language selection and Pass-1 retries.
+        for region in proposals:
+            i = len(regions)
+            regions.append(region)
+            located.append((i, region.xyxy))
+            crop = crop_deskewed_polygon(image, region.lines[0])
+            text, reason = "", "ocr_empty"
+            try:
+                # Hayai already retries the contrast variants inside read_batch.
+                variants = (crop,) if has_hayai else chain((crop,), contrast_crops(crop))
+                for variant in variants:
+                    bounds = (0, 0, *variant.size)
+                    if has_hayai:
+                        result = await asyncio.to_thread(self.vision.read_hayai_batch, variant, [(i, bounds)])
+                        value = result.get(i)
+                    elif language == "zh-Hans" and has_ocr48px():
+                        local = SimpleNamespace(lines=[rect_quad(bounds)], xyxy=bounds)
+                        result = await self.vision.read_48px_batch(np.asarray(variant), [local], [(0, bounds)])
+                        value = result.get(0)
+                    elif hasattr(self.vision, "read_ja"):
+                        value = await asyncio.to_thread(self.vision.read_ja, variant, bounds)
+                    else:
+                        reason = "pass2_unavailable"
+                        break
+                    text = normalize_read(value)
+                    if text:
+                        if len(HAN.findall(text))+len(KANA.findall(text)) < max(2, getattr(region, "glyph_count", 2)):
+                            text, reason = "", "partial_pass2"
+                            continue
+                        break
+            except (FileNotFoundError, RuntimeError, ImportError):
+                reason = "pass2_unavailable"
+            reads[i] = text
+            traces.append(dict(id=f"b{i+1:03d}", region_class="uncertain",
+                               reason="pass2_recovered" if text else reason))
         ocr_ms = _elapsed_ms(stage_started)
 
         resolved_model = resolve_model(model, self.profile, self.assets_root)
@@ -1395,7 +1450,8 @@ class LiveEngine:
             source = reads.get(index, "")
             normalized = normalize_sfx(source)
             if not (HAN.search(normalized) or KANA.search(normalized) or interjection(source)):
-                trace["reason"] = "unreadable"
+                if trace["reason"] == "unfit":
+                    trace["reason"] = "unreadable"
                 skip_indices.add(index)
                 unreadable.append(box)
                 continue
@@ -1414,10 +1470,37 @@ class LiveEngine:
                 skip_indices.add(index)
                 protected.append(_expanded_box(box, width, height, 5))
                 continue
-            role = cg.classify(regions[index], box, source, image.size, sfx=is_sfx)
-            style_info = cg.estimate(rgb, box, raw_mask)
-            trace.update(region_class=role, reason="accepted", **style_info)
             identity = f"b{index + 1:03d}"
+            region = regions[index]
+            style_info = cg.estimate(rgb, box, getattr(region, "cg_seed", raw_mask),
+                                     lines=getattr(region, "lines", ()), ring_pixels=pixels)
+            role = cg.classify(region, box, source, image.size, sfx=is_sfx, style=style_info)
+            # Thick black strokes alone can look bold in a narrow white balloon.
+            narrow_white = (box[3]-box[1] >= 2.2*(box[2]-box[0])
+                            and max(style_info["fg_color"]) < 60
+                            and not style_info["stroke_layers"] and not style_info["glow_radius"]
+                            and pixels.size and pixels.min() >= 235
+                            and all(edge.min() >= 235 for edge in cg.border(rgb, box, 0)))
+            if (not is_sfx and not getattr(region, "is_free_text", False)
+                    and (role == "free_text" or narrow_white) and min(style_info["bg_color"]) >= 235):
+                role = "dialogue"
+            if pixels.size and getattr(regions[index], "bubble_box", None) is not None:
+                style_info["bg_color"] = np.median(pixels, axis=0).astype(int).tolist()
+            style_info["font_family"] = cg.font_profile(role, source, style_info)
+            trace.update(region_class=role, **style_info)
+            uncertain = getattr(region, "uncertain_artwork", False) or (
+                getattr(region, "is_free_text", False) and trace["reason"] != "pass2_recovered"
+                and role == "free_text" and pixels.size and pixels.std(axis=0).max() >= RING_THRESHOLD)
+            if cg.unsafe_repair(dict(trace, uncertain_artwork=uncertain)):
+                skip_indices.add(index)
+                protected.append(box)
+                trace.update(reason="low_repair_confidence")
+                if is_sfx:
+                    bubbles.append(dict(id=identity, box=list(box), src=source, text="", vi="", is_sfx=True,
+                                        region_class=role, sfx_mode="keep", **style_info))
+                continue
+            if trace["reason"] not in ("recovered", "pass2_recovered"):
+                trace["reason"] = "accepted"
             bubble = {
                 "id": identity,
                 "box": list(box),
@@ -1652,7 +1735,7 @@ class LiveEngine:
                 ):
                     del warnings[identity]
         for box in protected:
-            restore(box)
+            restore(box, occupied)
         if sfx_items:
             failed = render_sfx_items(
                 rendered,
@@ -1689,7 +1772,7 @@ class LiveEngine:
                     intact = np.all(np.asarray(rendered.crop((x, y, r, b))) == repaired[y:b, x:r], axis=2)
                     footprint = ((x, y, r, b), mask & intact)
                 footprints.append((footprint, failed))
-            cg.restore_masks(rendered, original, footprints, occupied)
+            cg.restore_masks(rendered, original, footprints, occupied, plate=repaired)
         started = perf_counter()
         output = io.BytesIO()
         fmt = image_format.upper()
@@ -2184,7 +2267,7 @@ class LiveService:
     def _font_revision(self):
         root = getattr(self.engine, "assets_root", ROOT)
         paths = {typeset.active_dialogue_font(root, target_lang=lang) for lang in TARGET_LANGUAGES}
-        paths.update((typeset.SECONDARY_DIALOGUE_FONT, typeset.SFX_DISPLAY_FONT, typeset.SYMBOL_FALLBACK, "Nunito.ttf"))
+        paths.update(name for _, _, name in OFL_FONTS)
         return sha256(compact([(name, sha256_file(root / "fonts" / name)) for name in sorted(paths)
                                if (root / "fonts" / name).is_file()]).encode()).hexdigest()
 

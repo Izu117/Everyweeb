@@ -13,7 +13,7 @@ import unicodedata
 import cv2
 import numpy as np
 from fontTools.ttLib import TTFont
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from app.runtime import ROOT
 from app.vision.cg import chromatic, contrast, palette
@@ -26,6 +26,18 @@ SECONDARY_DIALOGUE_FONT = "BeVietnamPro-Medium.ttf"
 SYMBOL_FALLBACK = "MPLUSRounded1c-Bold.ttf"
 SFX_DISPLAY_FONT = "Bangers.ttf"
 SFX_NOTE_FONT = "PatrickHand-Regular.ttf"
+
+PROFILES = {
+    "heading": SECONDARY_DIALOGUE_FONT,
+    "ui_label": "Nunito.ttf",
+    "whisper": DEFAULT_DIALOGUE_FONT,
+    "shout": SFX_DISPLAY_FONT,
+    "handwriting": DEFAULT_DIALOGUE_FONT,
+    "narration": "Nunito.ttf",
+    "dialogue": DEFAULT_DIALOGUE_FONT,
+    "sfx": SFX_DISPLAY_FONT,
+}
+OPTIONAL_FONTS = (SECONDARY_DIALOGUE_FONT, "Nunito.ttf", DEFAULT_DIALOGUE_FONT, SYMBOL_FALLBACK)
 
 MIN_SIZE, MAX_SIZE = 12, 34
 BODY_MIN, BODY_TARGET = 18, 42
@@ -110,11 +122,10 @@ class LetteringFace:
 def font_for(text: str, style: str = "dialogue", *, family: str | None = None) -> str | None:
     main = family or active_dialogue_font()
     codepoints = {ord(char) for char in text if not char.isspace()}
-    preferred = {"heading": SECONDARY_DIALOGUE_FONT, "narration": "Nunito.ttf",
-                 "sfx": SFX_DISPLAY_FONT}.get(style, main)
-    if main in {"custom-dialogue.ttf", os.getenv("EVERYWEEB_DIALOGUE_FONT")} and style != "sfx":
+    preferred = main if style == "dialogue" else PROFILES.get(style, main)
+    if main in {"custom-dialogue.ttf", os.getenv("EVERYWEEB_DIALOGUE_FONT", "").strip()} and style != "sfx":
         preferred = main
-    for name in dict.fromkeys((preferred, main, SECONDARY_DIALOGUE_FONT, "Nunito.ttf")):
+    for name in dict.fromkeys((preferred, main, *OPTIONAL_FONTS)):
         if (ROOT / "fonts" / name).is_file() and codepoints <= coverage(name) | coverage(SYMBOL_FALLBACK):
             return name
     return None
@@ -137,6 +148,12 @@ def apply_style(layout, bubble, surface):
         if contrast(ink, bubble["bg_color"]) < 4.5:
             ink = [255]*3
     layout["ink"] = tuple(ink)
+    if surface not in {"white_box", "white_bubble"}:
+        for key in ("fill_type", "fill_colors", "stroke_layers", "shadow_offset", "shadow_color",
+                    "glow_radius", "glow_color", "rotation_deg", "slant_deg"):
+            if key in bubble:
+                layout[key] = bubble[key]
+        layout["bg_color"] = bubble["bg_color"]
     if halo and layout["stroke_px"]:
         layout["outline"] = tuple(halo)
 
@@ -283,9 +300,85 @@ def clear_art_rectangles(rect, occupied):
     return sorted(box for box in alternatives if box[2] - box[0] >= 12 and box[3] - box[1] >= 12)
 
 
-def paint_line(image, draw, line: str, x: int, y: int, box, layout):
+def layered_tile(ink, style, fill, outline, stroke):
+    """Composite a padded glyph alpha mask, then transform the complete tile."""
+    if min(ink.size) <= 0 or ink.getbbox() is None:
+        return Image.new("RGBA", (1, 1))
+    radius = min(12, int(style.get("glow_radius", 0)))
+    offset = style.get("shadow_offset") or (0, 0)
+    rings = style.get("stroke_layers") or []
+    if not rings and stroke:
+        rings = [dict(color=outline, width_px=stroke)]
+    widths = np.cumsum([max(1, min(8, round(layer["width_px"]))) for layer in rings])
+    pad = int(3*radius+max(map(abs, offset))+(widths[-1] if len(widths) else 0)+2)
+    ink = ImageOps.expand(ink, pad)
+    tile = Image.new("RGBA", ink.size)
+
+    def add(color, alpha, shift=(0, 0)):
+        layer = Image.new("RGBA", ink.size, color if isinstance(color, str) else tuple(color))
+        layer.putalpha(alpha)
+        tile.alpha_composite(layer, dest=tuple(map(int, shift)))
+
+    masks = [Image.fromarray(cv2.dilate(np.asarray(ink), cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2*int(w)+1,)*2))) for w in widths]
+    outer = masks[-1] if masks else ink
+    if radius and style.get("glow_color"):
+        from PIL import ImageFilter
+        add(style["glow_color"], outer.filter(ImageFilter.GaussianBlur(radius)))
+    if style.get("shadow_color"):
+        add(style["shadow_color"], outer, offset)
+    stops = style.get("fill_colors") if style.get("fill_type") == "linear_gradient" else None
+    bg = style.get("bg_color")
+    if bg and min(contrast(c, bg) for c in (stops or [fill])) < 4.5:
+        if not rings:
+            stops = None
+        elif contrast(rings[-1]["color"], bg) < 4.5:
+            best = max(([0]*3, [255]*3), key=lambda c: contrast(c, bg))
+            rings = [*rings[:-1], dict(rings[-1], color=best)]
+    for ring, mask in reversed(list(zip(rings, masks))):
+        add(ring["color"], mask)
+    if stops and len(stops) == 2:
+        _, top, _, bottom = ink.getbbox()
+        ramp = np.linspace(stops[0], stops[1], bottom-top).astype(np.uint8)
+        gradient = Image.fromarray(ramp[:, None]).resize((ink.width, bottom-top))
+        gradient.putalpha(ink.crop((0, top, ink.width, bottom)))
+        tile.alpha_composite(gradient, (0, top))
+    else:
+        add(fill, ink)
+    shear = math.tan(math.radians(np.clip(style.get("slant_deg", 0), -25, 25)))
+    if abs(shear) > .04:
+        extra = math.ceil(abs(shear)*tile.height)
+        tile = tile.transform((tile.width+extra, tile.height), Image.Transform.AFFINE,
+                              (1, shear, -extra if shear > 0 else 0, 0, 1, 0), Image.Resampling.BICUBIC)
+    if style.get("rotation_deg"):
+        tile = tile.rotate(-style["rotation_deg"], expand=True, resample=Image.Resampling.BICUBIC)
+    bounds = tile.getbbox()
+    return tile.crop(bounds) if bounds else Image.new("RGBA", (1, 1))
+
+
+def paint_line(image, draw, line, x, y, box, layout):
+    if not line.strip() or not box or box[2] <= box[0] or box[3] <= box[1]:
+        return
     scale = layout["raster_scale"]
     font = LetteringFace(layout["font"], layout["font_px"] * scale)
+    if (layout.get("stroke_layers") or layout.get("shadow_offset") or layout.get("glow_radius")
+            or layout.get("fill_type") == "linear_gradient" or abs(layout.get("rotation_deg", 0)) >= 5
+            or abs(layout.get("slant_deg", 0)) >= 5):
+        bbox = font.getbbox(line, anchor="ls", stroke_width=0)
+        if not bbox:
+            return
+        a, b, r, d = bbox
+        if r <= a or d <= b:
+            return
+        ink = Image.new("L", (r-a, d-b))
+        font.draw(ImageDraw.Draw(ink), (-a, -b), line, 255)
+        ink = ink.resize((max(1, round(ink.width*layout["horizontal_scale"]/scale)),
+                          max(1, round(ink.height/scale))), Image.Resampling.LANCZOS)
+        tile = layered_tile(ink, layout, layout["ink"], layout.get("outline", (255,)*3), layout["stroke_px"])
+        x0, y0, x1, y1 = box
+        tile.thumbnail((x1-x0, y1-y0), Image.Resampling.LANCZOS)
+        image.paste(tile, ((x0+x1-tile.width)//2, (y0+y1-tile.height)//2), tile.getchannel("A"))
+        return
     if scale == 1:
         font.draw(draw, (x, y), line, layout["ink"])
         return
@@ -293,7 +386,7 @@ def paint_line(image, draw, line: str, x: int, y: int, box, layout):
     size = x1 - x0, y1 - y0
     patch_size = size[0] * scale, size[1] * scale
     ratio = layout["horizontal_scale"]
-    origin = (x - x0) * scale / ratio, (y - y0) * scale
+    origin = (x-x0) * scale / ratio, (y-y0) * scale
     ink = Image.new("L", (math.ceil(patch_size[0] / ratio), patch_size[1]))
     font.draw(ImageDraw.Draw(ink), origin, line, 255)
     if ratio != 1:
@@ -327,6 +420,8 @@ def letter_page(image, bubbles, clean_plate: bool = False, protected=(), unreada
         text = caption(" ".join(item["text"] for item in items))
         style = "narration" if kind == "white_box" else "dialogue"
         style = items[0].get("region_class", style)
+        if kind in {"artwork", "colored_bubble"}:
+            style = items[0].get("font_family") or style
         family = font_for(text, style)
         align = "left" if kind == "white_box" else "center"
         invalid = not text.strip() or bool(JAPANESE.search(text))

@@ -6,7 +6,7 @@ from time import perf_counter
 import cv2
 import numpy as np
 
-from app.vision.cg import border, gradient, expand_mask as _expand_colored_glow_mask
+from app.vision.cg import border, gradient, segment_glyph_layers, unsafe_repair, expand_mask as _expand_colored_glow_mask
 from app.vision.bubble_geometry import intersection_area
 
 _KERNEL_3 = np.ones((3, 3), dtype=np.uint8)
@@ -99,7 +99,7 @@ def _crop_extent(start, end, max_crop_size=640):
     core = (end - start + 7) // 8 * 8
     padded = max(128, core + 2 * 96)
     cap = max_crop_size // 8 * 8
-    target = min(padded, cap) if core <= cap else padded
+    target = min(padded, cap) if core <= cap else core
     extra = target - (end - start)
     left = extra // 2
     return start - left, end + extra - left
@@ -119,9 +119,18 @@ async def _inpaint_crop(rgb, box, mask, lama, inpainter_config, max_crop_size):
     crop_mask = np.zeros(crop_rgb.shape[:2], dtype=np.uint8)
     region_slice = np.s_[y0 - top:y1 - top, x0 - left:x1 - left]
     crop_mask[region_slice] = mask
-    size = min(max_crop_size, max(crop_mask.shape))
-    config = inpainter_config(inpainting_size=size)
+    crop_h, crop_w = crop_mask.shape
+    oversized = max(crop_h, crop_w) > max_crop_size
+    if oversized:
+        scale = (max_crop_size // 8 * 8) / max(crop_h, crop_w)
+        dims = tuple(max(8, round(length * scale / 8) * 8) for length in (crop_w, crop_h))
+        crop_rgb = cv2.resize(crop_rgb, dims, interpolation=cv2.INTER_AREA)
+        coverage = cv2.resize(crop_mask.astype(np.float32), dims, interpolation=cv2.INTER_AREA)
+        crop_mask = (coverage > 0).astype(np.uint8) * 255
+    config = inpainter_config(inpainting_size=max(crop_mask.shape))
     crop_repaired = await lama.inpaint(crop_rgb, crop_mask, config, config.inpainting_size)
+    if oversized:
+        crop_repaired = cv2.resize(crop_repaired, (crop_w, crop_h), interpolation=cv2.INTER_LINEAR)
     return crop_repaired[region_slice]
 
 
@@ -290,7 +299,7 @@ def _clusters(regions, width, height):
         yield [regions[i] for i in members]
 
 
-async def _repair_cluster(repaired, cluster, protected, lama, config, max_crop_size, owners, repair_masks):
+async def _repair_cluster(repaired, cluster, protected, lama, config, max_crop_size, owners, repair_masks, precise):
     height, width = repaired.shape[:2]
     boxes = [box for box, _ in cluster]
     bounds = tuple(bound(values) for bound, values in zip((min, min, max, max), zip(*boxes)))
@@ -299,12 +308,19 @@ async def _repair_cluster(repaired, cluster, protected, lama, config, max_crop_s
     mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
     for (a, b, c, d), local in cluster:
         mask[b - y0:d - y0, a - x0:c - x0] |= local
-    selected = (_refine_non_uniform_mask(mask) > 0) & ~protected[y0:y1, x0:x1]
+    exact = all(id(local) in precise for _, local in cluster)
+    selected = ((mask if exact else _refine_non_uniform_mask(mask)) > 0) & ~protected[y0:y1, x0:x1]
     if not selected.any():
         return False
     alpha = cv2.GaussianBlur(selected.astype(np.float32), (7, 7), 0)
     alpha[selected] = 1.0
+    if exact:
+        alpha[~selected] = 0
+        extent = max(mask.shape)+192
+        max_crop_size = min(max_crop_size, next((n for n in (256, 512, 768) if n >= extent), 768))
     alpha[protected[y0:y1, x0:x1]] = 0.0
+    # LaMa returns the original pixels outside its input mask. Request the
+    # feather ring too so blending actually has repaired pixels there.
     inpaint_mask = cv2.dilate(selected.astype(np.uint8) * 255, _KERNEL_7)
     inpaint_mask[alpha == 0] = 0
     crop = await _inpaint_crop(repaired, box, inpaint_mask, lama, config, max_crop_size)
@@ -314,6 +330,9 @@ async def _repair_cluster(repaired, cluster, protected, lama, config, max_crop_s
         # Closing can join glyphs across regions. Attribute the actual alpha
         # support within each seed's maximum reach (4 close + 2 dilate + 3 blur).
         for (a, b, c, d), local in cluster:
+            if exact:
+                repair_masks[owners[id(local)]] = ((a, b, c, d), (local > 0) & visible[b-y0:d-y0, a-x0:c-x0])
+                continue
             l, t, r, s = max(a-9, x0), max(b-9, y0), min(c+9, x1), min(d+9, y1)
             seed = np.zeros((s-t, r-l), np.uint8)
             seed[b-t:d-t, a-l:c-l] = local
@@ -324,18 +343,65 @@ async def _repair_cluster(repaired, cluster, protected, lama, config, max_crop_s
     return True
 
 
+def analyze_surface(rgb, box, mask, *, bubble_box=None, std_threshold=14.0):
+    """Return surface class, robust background color and optional contour fill."""
+    x, y, r, b = box
+    if mask.shape[:2] == rgb.shape[:2]:
+        mask = mask[y:b, x:r]
+    mask = (mask > 0).astype(np.uint8)*255
+    if bubble_box is not None and not gradient(rgb, box):
+        white = _detect_solid_white_bubble(rgb, box, mask, bubble_box, std_threshold=std_threshold)
+        if white is not None:
+            pixels = _ring_pixels(rgb, box, mask)
+            pixels = pixels[pixels.min(axis=1) >= 230]
+            if pixels.size and np.percentile(abs(pixels.astype(float)-white[2]), 90) <= 4:
+                return "white_bubble", white[2], white
+    a, c, d, e = _expanded_box(box, rgb.shape[1], rgb.shape[0], 8)
+    area = rgb[c:e, a:d]
+    base = np.zeros(area.shape[:2], np.uint8)
+    base[y-c:b-c, x-a:r-a] = mask
+    ring = (cv2.dilate(base, _KERNEL_11) > 0) & (cv2.dilate(base, _KERNEL_3) == 0)
+    if ring.sum() < 16:
+        ring = _border_strip(base.shape) & (base == 0)
+    if not ring.any():
+        return "textured", None, None
+    yy, xx = np.where(ring)
+    pixels = area[ring].astype(float)
+    q = np.percentile(pixels, [5, 25, 75, 95], axis=0)
+    color = np.median(np.clip(pixels, q[1], q[2]), axis=0)
+    dev = abs(pixels-color).max(axis=1)
+    clean = dev <= max(6, np.percentile(dev, 97))
+    plane = np.column_stack((xx, yy, np.ones_like(xx)))
+    coeff = np.linalg.lstsq(plane[clean], pixels[clean], rcond=None)[0]
+    residual = np.sqrt(np.mean((pixels[clean]-plane[clean]@coeff)**2))
+    quadrants = [np.median(pixels[i & j], axis=0)
+                 for i in (xx < xx.mean(), xx >= xx.mean())
+                 for j in (yy < yy.mean(), yy >= yy.mean()) if (i & j).any()]
+    lap = abs(cv2.Laplacian(area, cv2.CV_32F))[ring].max(axis=1)
+    energy = np.percentile(lap, 90)
+    outer = np.concatenate((area[0], area[-1], area[:, 0], area[:, -1]))
+    shifted = False
+    if bubble_box is None and (np.ptp(color) >= 12 or np.ptp(outer, axis=1).max() >= 12):
+        outer = np.concatenate(border(rgb, box, 30))
+        shifted = abs(np.median(outer, axis=0)-color).max() >= 8 or outer.std(axis=0).max() >= std_threshold
+    flat = (not shifted and pixels[clean].std(axis=0).max() < std_threshold
+            and (q[2]-q[1]).max() <= 3 and (q[3]-q[0]).max() <= 6
+            and np.percentile(dev, 97) <= 5 and residual < 2
+            and np.ptp(quadrants, axis=0).max() <= 4 and energy <= 8 and not gradient(rgb, box))
+    if flat:
+        trimmed = pixels[((pixels >= q[0]) & (pixels <= q[3])).all(axis=1)]
+        return "flat", np.median(trimmed if trimmed.size else pixels[clean], axis=0).astype(np.uint8), None
+    split = ((dev > 5).mean() > .15 and np.unique(pixels, axis=0).shape[0] <= 4)
+    if energy > 12 or split or residual > 24:
+        return "textured", None, None
+    if residual < 1.6 and not shifted:
+        return "linear_gradient", None, None
+    return "curved_gradient", None, None
+
+
 async def redraw_hybrid(
-    rgb,
-    regions,
-    raw_mask,
-    lama,
-    inpainter_config,
-    max_crop_size=640,
-    std_threshold=14.0,
-    skip_boxes=None,
-    protected_boxes=(),
-    roles=(),
-    repair_masks=None,
+    rgb, regions, raw_mask, lama, inpainter_config, max_crop_size=640, std_threshold=14.0,
+    skip_boxes=None, protected_boxes=(), roles=(), repair_masks=None,
 ) -> tuple[np.ndarray, dict]:
     started = perf_counter()
     if max_crop_size < 128:
@@ -350,32 +416,38 @@ async def redraw_hybrid(
     excluded = [*protected_boxes, *(box for index, (_, box) in enumerate(located)
                                     if index in skip_indices or box in skip_rects)]
     filled, non_uniform, owners = [], [], {}
+    surface_counts = {}
+    precise = set()
     for index, (region, box) in enumerate(located):
         x0, y0, x1, y1 = box
         if x1 <= x0 or y1 <= y0 or index in skip_indices or box in skip_rects:
             continue
-        mask = _region_mask(region, box, raw_mask)
+        mask = getattr(region, "cg_seed", None)
+        if mask is None:
+            mask = _region_mask(region, box, raw_mask)
         bubble_box = getattr(region, "bubble_box", None)
-        white_fill = None
-        if bubble_box is not None and not gradient(rgb, box):
-            white_fill = _detect_solid_white_bubble(rgb, box, mask, bubble_box, std_threshold=std_threshold)
+        surface, color, white_fill = analyze_surface(rgb, box, mask, bubble_box=bubble_box,
+                                                      std_threshold=std_threshold)
+        surface_counts[surface] = surface_counts.get(surface, 0)+1
+        uniform = surface in ("flat", "white_bubble")
+        role = roles[index] if index < len(roles) else None
+        if not uniform or role in ("sfx", "uncertain_artwork"):
+            raw = getattr(region, "cg_seed", None)
+            if raw is None and raw_mask is not None:
+                raw = raw_mask[y0:y1, x0:x1] * (mask > 0)
+            layers = segment_glyph_layers(rgb, box, raw, excluded, region.lines, bubble_box=bubble_box)
+            if unsafe_repair(dict(region_class=role, repair_confidence=layers["repair_confidence"])):
+                continue
         if white_fill is not None:
-            uniform = True
             box, mask, color = white_fill
-        else:
-            pixels = _ring_pixels(rgb, box, mask)
-            uniform = bool(pixels.size and np.std(pixels, axis=0).max() < std_threshold and not gradient(rgb, box))
-            if uniform and bubble_box is None:
-                # A flat ring may be the outline itself. Compare a wider perimeter.
-                outer = np.concatenate(border(rgb, box, 30))
-                if np.ptp(outer, axis=1).max() >= 12 or np.ptp(pixels, axis=1).max() >= 12:
-                    uniform = (outer.std(axis=0).max() < std_threshold
-                               and abs(np.median(outer, axis=0)-np.median(pixels, axis=0)).max() < 12)
-            if uniform:
-                color = np.median(pixels, axis=0).astype(np.uint8)
-                box, mask = _uniform_fill_mask(rgb, region, box, mask, color)
-                if bubble_box is None:
-                    box, mask = _expand_colored_glow_mask(rgb, box, mask, excluded, region.lines)
+        elif uniform:
+            box, mask = _uniform_fill_mask(rgb, region, box, mask, color)
+            if bubble_box is None:
+                box, mask = _expand_colored_glow_mask(rgb, box, mask, excluded, region.lines)
+        elif layers["repair_mask"].any() and layers["repair_confidence"] > 0:
+            box = layers["box"]
+            mask = layers["repair_mask"].astype(np.uint8)*255
+            precise.add(id(mask))
         for protected in excluded:
             _exclude_box(mask, box, protected)
         selected = mask > 0
@@ -388,8 +460,6 @@ async def redraw_hybrid(
             if repair_masks is not None:
                 repair_masks[id(region)] = (box, selected)
         else:
-            if bubble_box is None:
-                box, mask = _expand_colored_glow_mask(rgb, box, mask, excluded, region.lines)
             owners[id(mask)] = id(region)
             non_uniform.append((box, mask))
 
@@ -402,15 +472,17 @@ async def redraw_hybrid(
         protected = protected.astype(bool)
         for (x0, y0, x1, y1), selected in filled:
             protected[y0:y1, x0:x1] |= selected
-        for cluster in _clusters(non_uniform, width, height):
+        groups = [[pair for pair in non_uniform if (id(pair[1]) in precise) == exact] for exact in (True, False)]
+        for cluster in (cluster for group in groups for cluster in _clusters(group, width, height)):
             cluster_count += await _repair_cluster(repaired, cluster, protected, lama, inpainter_config, max_crop_size,
-                                                   owners, repair_masks)
+                                                   owners, repair_masks, precise)
     if repair_masks:
         for identity, (box, support) in repair_masks.items():
             a, b, c, d = box
             changed = np.any(repaired[b:d, a:c] != rgb[b:d, a:c], axis=2)
             repair_masks[identity] = (box, support & changed)
     return repaired, {
+        "surface_counts": surface_counts,
         "bubble_fill_count": len(filled),
         "crop_lama_count": len(non_uniform),
         "single_pass_lama": False,

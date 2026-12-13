@@ -374,6 +374,13 @@ def _fit_english(text, family, rect, mask, stroke, baseline, solid):
     return None
 
 
+def _font_profile(bubble, surface):
+    role = bubble.get("region_class", "dialogue")
+    if surface in {"white_box", "white_bubble"} and role != "heading":
+        return role
+    return bubble.get("font_family") or role
+
+
 def letter_english_page(image, plate, bubbles, protected=(), *, target_lang: str = "en"):
     baseline = _page_baseline(image.size)
     default_family = typeset.active_dialogue_font(target_lang=target_lang)
@@ -393,7 +400,7 @@ def letter_english_page(image, plate, bubbles, protected=(), *, target_lang: str
             if not text or HAN.search(text) or KANA.search(text):
                 bubble["render_warning"] = "invalid translation"
                 continue
-            family = typeset.font_for(text, bubble.get("region_class", "dialogue"), family=default_family)
+            family = typeset.font_for(text, _font_profile(bubble, surface), family=default_family)
             if not family:
                 bubble["render_warning"] = "font missing glyphs"
                 continue
@@ -486,7 +493,7 @@ def _hyphenate(text, family, rect, size, ratio, halo, width=None):
 def fit_live_fallback(image, plate, bubble, occupied, protected=(), *, target_lang: str = "en"):
     family = typeset.active_dialogue_font(target_lang=target_lang)
     text = bubble["text"].strip()
-    family = typeset.font_for(text, bubble.get("region_class", "dialogue"), family=family)
+    family = typeset.font_for(text, _font_profile(bubble, bubble.get("layout", {}).get("container")), family=family)
     if not family:
         return False
     if not text:
@@ -592,7 +599,7 @@ def _sfx_colors(original, raw_mask, box):
     return typeset.INK, "#FFFFFF"
 
 
-def _sfx_tile(text, family, size, stroke, colors, width, height, angle):
+def _sfx_tile(text, family, size, stroke, colors, width, height, angle, style=None):
     face = typeset.LetteringFace(family, size)
     lines = typeset.wrapped(text, face, width, stroke)
     if not lines:
@@ -608,15 +615,7 @@ def _sfx_tile(text, family, size, stroke, colors, width, height, angle):
     draw = ImageDraw.Draw(ink)
     for i, (line, (left, _, right, _)) in enumerate(zip(lines, extents)):
         face.draw(draw, ((w - right - left) // 2, i * step - top), line, 255)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * stroke + 1,) * 2)
-    halo = Image.fromarray(cv2.dilate(np.asarray(ink), kernel))
-    tile = Image.new("RGBA", ink.size, colors[1])
-    tile.putalpha(halo)
-    foreground = Image.new("RGBA", ink.size, colors[0])
-    foreground.putalpha(ink)
-    tile.alpha_composite(foreground)
-    if angle:
-        tile = tile.rotate(-angle, expand=True, resample=Image.Resampling.BICUBIC)
+    tile = typeset.layered_tile(ink, dict(style or {}, rotation_deg=angle), *colors, stroke)
     area = tile.getbbox()
     if area is None or area[2] - area[0] > width or area[3] - area[1] > height:
         return None
@@ -642,7 +641,7 @@ def render_sfx_items(rendered, original, raw_mask, items, occupied, protected=()
         box = tuple(bubble["box"])
         x0, y0, x1, y1 = box
         replace = bubble["sfx_mode"] == "replace"
-        family = typeset.SFX_DISPLAY_FONT if replace else typeset.SFX_NOTE_FONT
+        family = typeset.SFX_DISPLAY_FONT if replace else typeset.active_dialogue_font(target_lang=target_lang)
         text = format_english_dialogue(bubble["text"]) if target_lang == "en" else bubble["text"]
         label = text.strip()
         family = typeset.font_for(label, "sfx" if replace else "dialogue", family=family)
@@ -676,6 +675,7 @@ def render_sfx_items(rendered, original, raw_mask, items, occupied, protected=()
                 width,
                 height,
                 angle,
+                bubble if replace else None,
             )
             if tile is None:
                 continue
