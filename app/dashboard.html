@@ -911,7 +911,11 @@
 
   $("clear-cache-btn").addEventListener("click", async () => {
     try {
-      const r = await fetch("/v1/cache/clear", { method: "POST" });
+      const r = await fetch("/v1/cache/clear", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ include_disk: true }),
+      });
       const d = await r.json();
       setNotice(STRINGS[lang].cacheCleared(d.cleared ?? 0));
       pollHealth();

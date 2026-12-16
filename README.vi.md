@@ -33,19 +33,21 @@
 - **Dùng `llama-server` tích hợp HOẶC nối thẳng Ollama / LM Studio sẵn có**: Có sẵn Ollama (`http://127.0.0.1:11434/v1`) hoặc LM Studio (`http://127.0.0.1:1234/v1`)? Chọn ngay trong popup extension (khóa chặt loopback cục bộ, khỏi tải trùng thêm 5 GB GGUF).
 - **Chế độ học — Hover X-Ray (Soi nguyên văn)**: Bật **Chế độ học** (hoặc giữ **`Shift`**) rồi rê chuột vào từng bóng thoại đã dịch để xem/bôi đen chữ gốc Nhật/Trung (tương thích trực tiếp với Yomitan) + nút **Chép** 1 bấm.
 - **Tự chọn cấu hình cho cả GTX lẫn RTX**: Tự nhận diện VRAM (`4–24+ GB`), kiến trúc GPU (`GTX 1060/1650/1660` cho tới `RTX 20/30/40/50`), tự chọn wheel PyTorch (`cu124` giữ hỗ trợ Pascal `sm_61`, `cu128` cho RTX 50xx `sm_120`), tự tắt FlashAttention trên Pascal/Vulkan và tự động dự phòng sang **Vulkan** nếu driver CUDA cũ.
-- **Dual-OCR + Redraw siêu nhanh** (*đo thật trên RTX 5070 Ti: OCR ~70 ms, xóa bóng trắng ~17 ms, trọn trang 2.0–3.1 giây*):
-  - **RT-DETR-v2** + **CTD** gộp cột thoại trong bóng chính xác.
-  - **Hayai OCR v2.7** cho thoại Nhật/SFX kết hợp **`ocr_ar_48px`** cho thoại Trung phồn/giản thể.
-  - Xóa nhanh lòng bóng trắng (không gọi LaMa, giữ sắc nét viền đen) và chỉ vá LaMa cục bộ cho nền họa tiết/screentone.
-- **Tiện ích trình duyệt đa ngôn ngữ tự động**: Mặc định tiếng Anh và **tự động chuyển sang tiếng Việt** nếu trình duyệt đặt tiếng Việt. Hỗ trợ bật riêng theo từng trang web, tải trước 5 trang kế tiếp, **Dịch trước cả bộ (Nền)** (hỗ trợ ảnh lazy-load & trình đọc JS gallery), **Auto Chapter Glossary**, tự động xóa RAM cache khi đóng tab, hỗ trợ trình đọc **`<canvas>`** và phím tắt **`Alt+V`** đối chiếu bản gốc/bản dịch.
+- RT-DETR-v2 và Comic Text Detector xác định bóng thoại và thứ tự đọc. Lượt OCR thứ hai kiểm tra các cột chữ bị bỏ sót trong bóng thoại trắng rộng.
+- Hayai OCR v2.7 Supernova đọc lời thoại và hiệu ứng âm thanh tiếng Nhật. `ocr_ar_48px` đọc chữ Trung giản thể và phồn thể.
+- Everyweeb xóa chữ trực tiếp trong bóng thoại nền trắng và chỉ dùng LaMa để vá vùng ảnh có họa tiết hoặc tram.
+- Tiện ích mặc định dùng tiếng Anh và tự chuyển sang tiếng Việt theo ngôn ngữ trình duyệt. Bạn có thể bật dịch theo từng trang web, tải trước 5 trang, dịch cả chương trong nền và tự tạo bảng thuật ngữ cho chương. Tiện ích hỗ trợ truyện cuộn dài tải ảnh dần, thư viện ảnh dùng JavaScript và trình đọc `<canvas>`. Nhấn `Alt+V` để đối chiếu bản gốc và bản dịch.
+- Khi đóng tab, trình duyệt và máy chủ xóa cache của tab đó khỏi RAM. Cache trên đĩa được giữ qua các phiên, mặc định dùng tối đa 1 GB trong `cache/`. Đặt `LIVE_DISK_CACHE_ENABLED=0` để tắt. Chọn **Xóa cache** trong Dashboard hoặc tiện ích để xóa dữ liệu đã lưu.
 - **CLI dịch thư mục gọn**: Dùng chung nhân Live để dịch nguyên chương truyện trên ổ cứng.
+
+Trong lần đo trực tiếp với v1.4.0 trên RTX 5070 Ti (16 GB), mỗi trang chưa có trong cache mất khoảng 2,43 giây sau khi mô hình chạy ổn định. Đọc lại từ RAM mất khoảng 10 ms/trang. Khi đã nạp các mô hình, mức dùng VRAM vào khoảng 10,3–12,2 GB.
 
 ---
 
 ## Cài đặt nhanh 1-Click (Windows)
 
 1. Yêu cầu: Windows 10/11 64-bit và GPU NVIDIA (driver cũ tự chuyển Vulkan) — **KHÔNG cần cài sẵn Python hay `uv`**, bộ cài tự tải bản portable sạch có kiểm SHA-256.
-2. Tải **`Everyweeb-v1.3.0-Windows.zip`** tại mục [Releases (Bản phát hành mới nhất)](https://github.com/Izu117/Everyweeb/releases/latest), giải nén ra một thư mục bất kỳ (ví dụ `C:\Everyweeb`), rồi nhấp đúp **`Install.bat`** hoặc chạy PowerShell:
+2. Tải **`Everyweeb-v1.4.0-Windows.zip`** tại mục [Releases (Bản phát hành mới nhất)](https://github.com/Izu117/Everyweeb/releases/latest), giải nén ra một thư mục bất kỳ (ví dụ `C:\Everyweeb`), rồi nhấp đúp **`Install.bat`** hoặc chạy PowerShell:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
@@ -70,3 +72,14 @@ Script sẽ tự kiểm tra GPU, cài đúng PyTorch, tải `llama.cpp` (`cuda-1
 ### Tùy chỉnh Glossary & Font cá nhân
 - Sao chép `rules/glossary.example.json` thành `rules/glossary.json` để khóa tên nhân vật/thuật ngữ.
 - Mặc định dùng font mở SIL OFL (`PatrickHand-Regular.ttf`, `BeVietnamPro-Medium.ttf`, `Bangers.ttf` — đủ dấu tiếng Việt). Nếu muốn dùng font truyện riêng trên máy, chỉ cần đặt file tại `fonts/custom-dialogue.ttf`.
+
+## Lộ trình
+
+Bản v1.4.0 bổ sung mặt nạ cho từng bề mặt trên trang CG, hỗ trợ vẽ lại và dàn chữ trên nhiều lớp. Lượt OCR thứ hai tìm lại chữ bị bỏ sót. Cache có ba tầng gồm tab trình duyệt, RAM máy chủ và ổ đĩa cục bộ (đặt `LIVE_DISK_CACHE_ENABLED=0` để tắt cache trên đĩa). Tiện ích tạm dừng kiểm tra `<canvas>` định kỳ khi tắt tự động dịch. Có thể xem thời gian xử lý từng bước từ đầu đến cuối tại `/v1/profiler/traces`.
+
+Các mục sau chưa có lịch phát hành.
+
+- Manhwa Hàn Quốc (thử nghiệm). Thử OCR chữ Hangul và chia ảnh cuộn dài thành từng đoạn để xử lý.
+- AMD Radeon (thử nghiệm). Tùy chọn `-Backend vulkan` đã có sẵn. LLM chạy qua Vulkan, còn các mô hình xử lý ảnh chạy trên CPU. Nhóm chưa thử trên GPU Radeon thực tế. Nếu bạn thử, vui lòng gửi tên GPU và nhật ký từ `/v1/profiler/traces`.
+- Hướng dẫn chọn mô hình cho máy cấu hình thấp. Kiểm tra khả năng tương thích với mẫu hội thoại của TranslateGemma và viết hướng dẫn về các mô hình lượng tử hóa nhỏ hơn cùng cách dùng máy chủ trong mạng LAN. Everyweeb vẫn chạy 100% cục bộ, không dùng API dịch trên đám mây.
+- Cài đặt trên Linux. Nhóm chưa có máy Linux để kiểm thử. Rất mong nhận được PR cho `install.sh` hoặc phần đóng gói.

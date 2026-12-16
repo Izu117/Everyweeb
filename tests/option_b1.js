@@ -42,6 +42,25 @@ vm.runInNewContext([
 ].join("\n"), env);
 assert.deepEqual(revoked, Array.from({length:10}, (_, i) => String(i + 1)));
 
+// Idle canvases are never read back while auto and manual translation are both off.
+vm.runInNewContext(between(source, "const tracksCanvas", "function scheduleSettle") + `
+  let samples = 0;
+  function sampleCanvasSignature() { samples++; return "same"; }
+  const record = {img: {}, status: "idle", canvasSig: "stale"};
+  checkCanvasRecord(record);
+  assert.equal(samples, 0);
+  assert.equal(record.canvasSig, null);
+  for (const active of [{manual: true}, {waitManual: true}, {status: "done"}, {layer: {}}])
+    checkCanvasRecord({img: {}, status: "idle", canvasSig: "same", ...active});
+  assert.equal(samples, 4);
+  autoEnabled = true;
+  checkCanvasRecord({img: {}, status: "idle", canvasSig: "same"});
+  autoEnabled = false;
+  pretranslateActive = true;
+  checkCanvasRecord({img: {}, status: "idle", canvasSig: "same"});
+  assert.equal(samples, 6);
+`, { assert, clearTimeout() {}, autoEnabled: false, pretranslateActive: false });
+
 assert.match(background, /case "CACHE_SCOPE":\s*return reply\(callServer\("\/cache\/scope"/);
 vm.runInNewContext(between(source, "const CANVAS_SETTLE_MAX_MS", "const HREF_WATCH_MS") + `
   let scope = "first";

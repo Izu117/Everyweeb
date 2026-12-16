@@ -817,7 +817,18 @@
     removeLayer(record);
   }
 
+  // Pixel readback is only paid while something depends on this canvas.
+  const tracksCanvas = (record) => autoEnabled || pretranslateActive || record.manual || record.waitManual ||
+    record.status !== "idle" || Boolean(record.layer);
+
   function checkCanvasRecord(record) {
+    if (!tracksCanvas(record)) {
+      // Forget the old fingerprint so a later translation samples the canvas afresh.
+      clearTimeout(record.canvasSettleTimer);
+      record.canvasSettleTimer = record.canvasSig = record.canvasPendingSig = record.hotFrame = null;
+      record.turnStarted = record.firstPaint = record.stableAt = null;
+      return;
+    }
     const sig = sampleCanvasSignature(record.img);
     if (sig === record.canvasSig) return;
     if (sig === record.canvasPendingSig && record.canvasSettleTimer) return; // Already waiting for it to settle.

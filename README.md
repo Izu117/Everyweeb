@@ -41,7 +41,7 @@
 
 ## Measured Local Benchmark (RTX 5070 Ti 16 GB · `qwen3.5_9b`)
 
-Real end-to-end timings measured locally on 1200×1660 full-color Japanese comic pages (*Pepper&Carrot* Ep.06, CC BY 4.0) with all vision models + Qwen3.5-9B resident (`~10.5 GB` steady-state VRAM):
+The table covers 1200×1660 full-color Japanese pages from *Pepper&Carrot* Ep.06 (CC BY 4.0), with the vision models and Qwen3.5-9B loaded.
 
 | Stage | Measured Time | Engine |
 | :--- | :--- | :--- |
@@ -49,7 +49,9 @@ Real end-to-end timings measured locally on 1200×1660 full-color Japanese comic
 | Japanese / Chinese OCR | **`69–131 ms`** | Hayai OCR v2.7 Supernova / `ocr_ar_48px` |
 | Solid-White Bubble Redraw | **`17–18 ms`** | 0-LaMa interior wipe (LaMa only for art/screentone) |
 | Local LLM Translation | `0.95–1.28 s` | `llama-server` (`Qwen3.5-9B Q4_K_M`, 0 cloud calls) |
-| **Total per Page (PNG)** | **`2.0–3.1 s`** | **0 render warnings** (instant `<50 ms` on prefetched cache hits) |
+| **Total per Page (PNG)** | **`2.0–3.1 s`** | 0 render warnings |
+
+In a live v1.4.0 run on an RTX 5070 Ti (16 GB), uncached pages took about 2.43 s/page after model warm-up. Replaying pages from RAM took about 10 ms/page. VRAM usage was about 10.3–12.2 GB with the models loaded.
 
 ---
 
@@ -63,11 +65,11 @@ Real end-to-end timings measured locally on 1200×1660 full-color Japanese comic
 - **Built-in `llama-server` OR Connect Your Ollama / LM Studio**: Already running Ollama (`http://127.0.0.1:11434/v1`) or LM Studio (`http://127.0.0.1:1234/v1`)? Point Everyweeb to it right from the extension popup (or `--llm-url`) — strictly loopback-only, zero duplicate 5 GB model downloads.
 - **Hover X-Ray / Study Mode**: Turn on **Study Mode** (or hold **`Shift`** anytime) and hover any translated bubble to inspect the selectable raw Japanese/Chinese text (works directly with Yomitan / 10ten) with 1-click Copy.
 - **GTX & RTX Auto-Profiles**: Automatically detects your NVIDIA GPU architecture (`sm_61` Pascal through `sm_120` Blackwell), VRAM (`4–24+ GB`), and driver version — picking the right PyTorch CUDA wheel (`cu124` / `cu128`), vision precision (`FP32` / `FP16` / `BF16`), `llama.cpp` backend (`CUDA` or `Vulkan` fallback), FlashAttention flags, and default model.
-- **Dual-OCR & Clean Redraw**:
-  - **RT-DETR-v2** + **Comic Text Detector** for accurate bubble containment and reading order, plus missed-column OCR recovery inside wide white bubbles.
-  - **Hayai OCR v2.7 Supernova** for fast Japanese dialogue & SFX, paired with **`ocr_ar_48px`** for Traditional/Simplified Chinese bubbles.
-  - Instant solid-white bubble interior wipe + native-DPI `lama_large_512px` patch inpainting with colored-glow cleanup for floating dialogue on full-color pages.
-- **Localized Browser Extension (MV3)**: English by default, auto-switches to Vietnamese (`_locales/en` and `_locales/vi`). Supports long-strip lazy-load readers, single-page JS gallery readers, `<canvas>` readers, 5-page prefetching, **Background Chapter Pre-translate**, **Auto Chapter Glossary**, per-tab RAM cache auto-purge on close, and `Alt+V` original/translation toggle.
+- RT-DETR-v2 and Comic Text Detector locate bubbles and determine reading order. A second OCR pass checks wide white bubbles for missed columns.
+- Hayai OCR v2.7 Supernova reads Japanese dialogue and sound effects. `ocr_ar_48px` reads Simplified and Traditional Chinese.
+- Redraw clears solid-white bubble interiors directly. For artwork and screentones, `lama_large_512px` repairs local patches at the original resolution.
+- The MV3 extension defaults to English and switches to Vietnamese for Vietnamese browsers (`_locales/en` and `_locales/vi`). It supports lazy-loaded strips, JS galleries and `<canvas>` readers. It can prefetch five pages, translate chapters in the background and build a chapter glossary. Press `Alt+V` to toggle the translation.
+- Closing a tab clears its browser and server RAM caches. The disk cache persists across sessions and uses up to 1 GB under `cache/` by default. Set `LIVE_DISK_CACHE_ENABLED=0` to disable it. Use **Clear cache** in the dashboard or extension to delete cached data.
 - **Compact Folder CLI**: Translate an entire local chapter folder with rolling 10-line context, automatic chapter name glossary propagation, optional custom glossary, and `--llm-url` support.
 
 ---
@@ -95,7 +97,7 @@ Real end-to-end timings measured locally on 1200×1660 full-color Japanese comic
 - **No manual Python or `uv` install required** — `Install.bat` automatically downloads a SHA-256 verified portable `uv` and isolated runtime into the app folder.
 
 ### 1. Download & Install
-1. Download **`Everyweeb-v1.3.0-Windows.zip`** from the [Latest Release](https://github.com/Izu117/Everyweeb/releases/latest) *(or clone this repo)* and extract it to a folder (e.g., `C:\Everyweeb`).
+1. Download **`Everyweeb-v1.4.0-Windows.zip`** from the [Latest Release](https://github.com/Izu117/Everyweeb/releases/latest) *(or clone this repo)* and extract it to a folder (e.g., `C:\Everyweeb`).
 2. Double-click **`Install.bat`**, or run in PowerShell:
 
 ```powershell
@@ -168,6 +170,17 @@ Download additional models anytime:
 - **Custom Comic Font**: Default fonts are SIL OFL (`PatrickHand-Regular.ttf`, `BeVietnamPro-Medium.ttf`, `Bangers.ttf`). To use your own local comic font, place it at `fonts/custom-dialogue.ttf` or set `EVERYWEEB_DIALOGUE_FONT`.
 
 ---
+
+## Roadmap
+
+v1.4.0 adds surface masks for CG pages and supports redraw and typesetting across multiple layers. A second OCR pass recovers missed text. The three cache tiers are the browser tab, server RAM and local disk (`LIVE_DISK_CACHE_ENABLED=0` disables disk caching). The extension skips periodic `<canvas>` checks when auto-translate is off. The end-to-end profiler exposes traces at `/v1/profiler/traces`.
+
+Planned work has no release dates.
+
+- Korean manhwa (experimental). Test Hangul OCR and split long strips into smaller images for processing.
+- AMD Radeon (experimental). `-Backend vulkan` already runs the LLM with Vulkan and vision models on the CPU. We haven’t tested it on Radeon hardware. Testers are welcome. Please include your GPU model and logs from `/v1/profiler/traces`.
+- Model and low-end hardware guides. Test TranslateGemma’s chat template and document smaller quantized models and LAN server setups. Everyweeb stays 100% local. It uses no cloud translation APIs.
+- Linux setup. We don’t have a Linux test machine yet. PRs for `install.sh` or packaging are welcome.
 
 ## Development & Tests
 
