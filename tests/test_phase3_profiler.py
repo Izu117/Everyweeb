@@ -164,9 +164,14 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
     async def test_saturation(self):
         await self.submit(0)
         self.engine.release.clear()
-        tasks = [asyncio.create_task(self.submit(i, str(i), priority="prefetch")) for i in range(1, 26)]
+        tasks = [asyncio.create_task(self.submit(1, "1", priority="prefetch"))]
         try:
             async with asyncio.timeout(10):
+                # Wait for the worker to take task 1 before filling all 24 queue slots.
+                while len(self.engine.calls) < 2:
+                    await asyncio.sleep(.005)
+                tasks.extend(asyncio.create_task(self.submit(i, str(i), priority="prefetch"))
+                             for i in range(2, 26))
                 while self.service.queue.qsize() != 24 or not self.engine.calls[-1]:
                     await asyncio.sleep(.005)
             start = perf_counter()
